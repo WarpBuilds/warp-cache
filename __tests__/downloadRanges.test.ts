@@ -1,0 +1,457 @@
+import * as crypto from 'crypto'
+import * as fs from 'fs'
+import * as http from 'http'
+import * as os from 'os'
+import * as path from 'path'
+import * as net from 'net'
+import {downloadCacheHttpClientConcurrent} from '../src/internal/downloadUtils.js'
+
+const MiB = 1024 * 1024
+// Three 4 MiB ranges and a short tail.
+const body = crypto.randomBytes(12 * MiB + 12345)
+
+type Handler = (
+  start: number,
+  end: number,
+  res: http.ServerResponse,
+  n: number
+) => void
+
+interface Fake {
+  url: string
+  starts: number[]
+  ifMatch: (string | undefined)[]
+  open: () => number
+  close: () => Promise<void>
+}
+
+// A range server over body. handler decides how each range request is
+// answered; n counts range requests so far. The size probe (bytes=0-0) is
+// always answered at once.
+async function fakeServer(
+  handler: Handler,
+  probe?: (res: http.ServerResponse) => void
+): Promise<Fake> {
+  const starts: number[] = []
+  const ifMatch: (string | undefined)[] = []
+  const sockets = new Set<import('net').Socket>()
+  let n = 0
+  const server = http.createServer((req, res) => {
+    const m = /bytes=(\d+)-(\d+)/.exec(req.headers.range ?? '')
+    if (!m) {
+      res.statusCode = 400
+      res.end()
+      return
+    }
+    const start = Number(m[1])
+    const end = Math.min(Number(m[2]), body.length - 1)
+    res.setHeader('ETag', '"v1"')
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${body.length}`)
+    res.setHeader('Content-Length', String(end - start + 1))
+    res.statusCode = 206
+    if (start === 0 && end === 0) {
+      if (probe) probe(res)
+      else res.end(body.subarray(0, 1))
+      return
+    }
+    starts.push(start)
+    ifMatch.push(req.headers['if-match'])
+    handler(start, end, res, n++)
+  })
+  server.on('connection', s => {
+    sockets.add(s)
+    s.on('close', () => sockets.delete(s))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const {port} = server.address() as net.AddressInfo
+  return {
+    url: `http://127.0.0.1:${port}/obj`,
+    starts,
+    ifMatch,
+    open: () => sockets.size,
+    close: async () => {
+      for (const s of sockets) s.destroy()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  }
+}
+
+function fast(start: number, end: number, res: http.ServerResponse): void {
+  res.end(body.subarray(start, end + 1))
+}
+
+// Sends the range in 64 KiB chunks, one every everyMs.
+function trickle(
+  start: number,
+  end: number,
+  res: http.ServerResponse,
+  everyMs: number
+): void {
+  let at = start
+  const t = setInterval(() => {
+    const to = Math.min(at + 64 * 1024, end + 1)
+    res.write(body.subarray(at, to))
+    at = to
+    if (at > end) {
+      clearInterval(t)
+      res.end()
+    }
+  }, everyMs)
+  res.on('close', () => clearInterval(t))
+}
+
+let dir: string
+let archive: string
+let fake: Fake | undefined
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ranges-'))
+  archive = path.join(dir, 'cache.tzst')
+})
+
+afterEach(async () => {
+  await fake?.close()
+  fake = undefined
+  fs.rmSync(dir, {recursive: true, force: true})
+})
+
+function whole(): boolean {
+  return Buffer.compare(fs.readFileSync(archive), body) === 0
+}
+
+test('a fast download is whole', async () => {
+  fake = await fakeServer(fast)
+  await downloadCacheHttpClientConcurrent(fake.url, archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 10000
+  })
+  expect(whole()).toBe(true)
+  expect(fake.starts.sort((a, b) => a - b)).toEqual(
+    [0, 4, 8, 12].map(x => x * MiB)
+  )
+  // Every range asks for the version the size probe saw.
+  expect(fake.ifMatch).toEqual(['"v1"', '"v1"', '"v1"', '"v1"'])
+})
+
+test('a slow but steady range is left to finish', async () => {
+  // 4 MiB at 64 KiB every 40 ms takes about 2.6 s, far past the 300 ms stall
+  // limit, but bytes never stop for 300 ms.
+  fake = await fakeServer((start, end, res) =>
+    start === 4 * MiB ? trickle(start, end, res, 40) : fast(start, end, res)
+  )
+  await downloadCacheHttpClientConcurrent(fake.url, archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 20000
+  })
+  expect(whole()).toBe(true)
+  expect(fake.starts.filter(s => s >= 4 * MiB && s < 8 * MiB)).toEqual([
+    4 * MiB
+  ])
+})
+
+test('a range dropped mid-body resumes from the bytes it has', async () => {
+  let dropped = false
+  fake = await fakeServer((start, end, res) => {
+    if (start === 0 && !dropped) {
+      dropped = true
+      res.write(body.subarray(0, MiB), () => res.socket?.destroy())
+      return
+    }
+    fast(start, end, res)
+  })
+  await downloadCacheHttpClientConcurrent(fake.url, archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 10000
+  })
+  expect(whole()).toBe(true)
+  // The retry asked for the rest of the range, not the whole of it again.
+  expect(fake.starts.filter(s => s < 4 * MiB)).toEqual([0, MiB])
+})
+
+test('a stalled range is cut and resumed, and its connection closed', async () => {
+  let stalled: http.ServerResponse | undefined
+  let stalledClosed = false
+  fake = await fakeServer((start, end, res) => {
+    if (start === 8 * MiB && !stalled) {
+      stalled = res
+      res.on('close', () => (stalledClosed = true))
+      res.write(body.subarray(start, start + 100 * 1024))
+      return // and send nothing more
+    }
+    fast(start, end, res)
+  })
+  await downloadCacheHttpClientConcurrent(fake.url, archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 10000
+  })
+  expect(whole()).toBe(true)
+  expect(fake.starts.filter(s => s >= 8 * MiB && s < 12 * MiB)).toEqual([
+    8 * MiB,
+    8 * MiB + 100 * 1024
+  ])
+  await new Promise(resolve => setTimeout(resolve, 50))
+  expect(stalledClosed).toBe(true)
+})
+
+test('a server error is retried', async () => {
+  let failed = false
+  fake = await fakeServer((start, end, res) => {
+    if (start === 4 * MiB && !failed) {
+      failed = true
+      res.statusCode = 503
+      res.removeHeader('Content-Range')
+      res.removeHeader('Content-Length')
+      res.end()
+      return
+    }
+    fast(start, end, res)
+  })
+  await downloadCacheHttpClientConcurrent(fake.url, archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 10000
+  })
+  expect(whole()).toBe(true)
+})
+
+test('a refused range fails the download at once and stops the rest', async () => {
+  fake = await fakeServer((start, end, res) => {
+    if (start === 0) {
+      res.statusCode = 403
+      res.removeHeader('Content-Range')
+      res.removeHeader('Content-Length')
+      res.end()
+      return
+    }
+    trickle(start, end, res, 100)
+  })
+  const began = Date.now()
+  await expect(
+    downloadCacheHttpClientConcurrent(fake.url, archive, {
+      timeoutInMs: 5000,
+      segmentTimeoutInMs: 60000
+    })
+  ).rejects.toThrow('Cache range request answered 403')
+  expect(Date.now() - began).toBeLessThan(3000)
+  // Requests sent with the refused one may still land, but none is sent after
+  // it: each range is asked for at most once.
+  await new Promise(resolve => setTimeout(resolve, 300))
+  expect(new Set(fake.starts).size).toBe(fake.starts.length)
+  expect(fake.starts.length).toBeLessThanOrEqual(4)
+  expect(fake.open()).toBe(0)
+})
+
+test('a download that outlives its budget fails and closes its connections', async () => {
+  // Every attempt at the last range sends a little and stalls.
+  fake = await fakeServer((start, end, res) => {
+    if (start >= 12 * MiB) {
+      res.write(body.subarray(start, start + 1024))
+      return
+    }
+    fast(start, end, res)
+  })
+  const began = Date.now()
+  await expect(
+    downloadCacheHttpClientConcurrent(fake.url, archive, {
+      timeoutInMs: 200,
+      segmentTimeoutInMs: 1500
+    })
+  ).rejects.toThrow('did not finish within 2 s')
+  const took = Date.now() - began
+  expect(took).toBeGreaterThanOrEqual(1400)
+  expect(took).toBeLessThan(4000)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(fake.open()).toBe(0)
+})
+
+test('a size probe dropped after its headers does not hang the restore', async () => {
+  fake = await fakeServer(fast, res => {
+    res.flushHeaders()
+    setTimeout(() => res.socket?.destroy(), 20)
+  })
+  await downloadCacheHttpClientConcurrent(fake.url, archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 5000
+  })
+  expect(whole()).toBe(true)
+})
+
+test('a range that never gets headers is bounded by the budget', async () => {
+  // The last range's requests are never answered at all.
+  fake = await fakeServer((start, end, res) => {
+    if (start >= 12 * MiB) return
+    fast(start, end, res)
+  })
+  const began = Date.now()
+  await expect(
+    downloadCacheHttpClientConcurrent(fake.url, archive, {
+      timeoutInMs: 5000,
+      segmentTimeoutInMs: 1000
+    })
+  ).rejects.toThrow('did not finish within 1 s')
+  expect(Date.now() - began).toBeLessThan(2000)
+})
+
+test('a failed range does not wait on another range stuck before headers', async () => {
+  fake = await fakeServer((start, end, res) => {
+    if (start === 0) {
+      setTimeout(() => {
+        res.statusCode = 403
+        res.removeHeader('Content-Range')
+        res.removeHeader('Content-Length')
+        res.end()
+      }, 200)
+      return
+    }
+    // Every other range waits forever for its headers.
+  })
+  const began = Date.now()
+  await expect(
+    downloadCacheHttpClientConcurrent(fake.url, archive, {
+      timeoutInMs: 10000,
+      segmentTimeoutInMs: 60000
+    })
+  ).rejects.toThrow('Cache range request answered 403')
+  expect(Date.now() - began).toBeLessThan(1500)
+})
+
+test('a range answered with the wrong bytes fails the download', async () => {
+  fake = await fakeServer((start, end, res) => {
+    if (start === 4 * MiB) {
+      res.setHeader('Content-Range', `bytes ${start}-${start}/${body.length}`)
+      res.removeHeader('Content-Length')
+      res.end(body.subarray(start, end + 1))
+      return
+    }
+    fast(start, end, res)
+  })
+  await expect(
+    downloadCacheHttpClientConcurrent(fake.url, archive, {
+      timeoutInMs: 300,
+      segmentTimeoutInMs: 10000
+    })
+  ).rejects.toThrow(`answered "bytes ${4 * MiB}-${4 * MiB}/${body.length}"`)
+})
+
+test('a size probe that never answers is bounded by the budget', async () => {
+  fake = await fakeServer(fast, () => {
+    // never answer
+  })
+  const began = Date.now()
+  await expect(
+    downloadCacheHttpClientConcurrent(fake.url, archive, {
+      timeoutInMs: 10000,
+      segmentTimeoutInMs: 500
+    })
+  ).rejects.toThrow('did not finish within 1 s')
+  expect(Date.now() - began).toBeLessThan(1500)
+})
+
+test('a budget of 0 keeps the default instead of failing at once', async () => {
+  fake = await fakeServer(fast)
+  await downloadCacheHttpClientConcurrent(fake.url, archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 0
+  })
+  expect(whole()).toBe(true)
+})
+
+function answer(res: http.ServerResponse, status: number): void {
+  res.statusCode = status
+  res.removeHeader('Content-Range')
+  res.removeHeader('Content-Length')
+  res.end()
+}
+
+test('an archive that changes mid-download fails the download', async () => {
+  // A range dropped part way, then the object is replaced: the resumed
+  // request's If-Match no longer holds.
+  let dropped = false
+  fake = await fakeServer((start, end, res) => {
+    if (start === 0 && !dropped) {
+      dropped = true
+      res.write(body.subarray(0, 16), () => res.socket?.destroy())
+      return
+    }
+    if (start === 16) return answer(res, 412)
+    fast(start, end, res)
+  })
+  await expect(
+    downloadCacheHttpClientConcurrent(fake.url, archive, {
+      timeoutInMs: 300,
+      segmentTimeoutInMs: 10000
+    })
+  ).rejects.toThrow('The cache archive changed while it was downloading')
+})
+
+test('throttling on the size probe and on a range is retried', async () => {
+  let probes = 0
+  let failed = false
+  fake = await fakeServer(
+    (start, end, res) => {
+      if (start === 4 * MiB && !failed) {
+        failed = true
+        return answer(res, 429)
+      }
+      fast(start, end, res)
+    },
+    res => {
+      if (probes++ === 0) return answer(res, 429)
+      res.end(body.subarray(0, 1))
+    }
+  )
+  await downloadCacheHttpClientConcurrent(fake.url, archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 20000
+  })
+  expect(whole()).toBe(true)
+  expect(probes).toBe(2)
+}, 15000)
+
+test('a size probe that keeps failing reports its status', async () => {
+  fake = await fakeServer(fast, res => answer(res, 503))
+  await expect(
+    downloadCacheHttpClientConcurrent(fake.url, archive, {
+      timeoutInMs: 300,
+      segmentTimeoutInMs: 30000
+    })
+  ).rejects.toThrow('Cache size request answered 503')
+}, 20000)
+
+test('a stalled range is cut even when the server never closes', async () => {
+  // A raw server that leaves its side open after the client half-closes, so
+  // only the stall timer can end the stalled body.
+  let first = true
+  const server = net.createServer({allowHalfOpen: true}, sock => {
+    sock.on('error', () => undefined)
+    let buf = ''
+    sock.on('data', d => {
+      buf += d.toString('latin1')
+      while (buf.includes('\r\n\r\n')) {
+        const head = buf.slice(0, buf.indexOf('\r\n\r\n'))
+        buf = buf.slice(buf.indexOf('\r\n\r\n') + 4)
+        const [, start, end] = /bytes=(\d+)-(\d+)/.exec(head)!.map(Number)
+        sock.write(
+          `HTTP/1.1 206 Partial Content\r\nETag: "v1"\r\nContent-Range: bytes ${start}-${end}/${body.length}\r\nContent-Length: ${end - start + 1}\r\n\r\n`
+        )
+        if (start === 4 * MiB && first) {
+          first = false
+          sock.write(body.subarray(start, start + 1000))
+          continue // never send the rest, never close
+        }
+        sock.write(body.subarray(start, end + 1))
+      }
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const {port} = server.address() as net.AddressInfo
+  try {
+    await downloadCacheHttpClientConcurrent(
+      `http://127.0.0.1:${port}/o`,
+      archive,
+      {timeoutInMs: 300, segmentTimeoutInMs: 5000}
+    )
+    expect(whole()).toBe(true)
+  } finally {
+    server.close()
+  }
+})

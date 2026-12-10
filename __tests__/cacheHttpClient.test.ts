@@ -77,6 +77,18 @@ test('getCacheVersion drops the architecture when cross-arch is on', async () =>
   )
 })
 
+const savedSegmentTimeout = process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS']
+beforeEach(() => {
+  delete process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS']
+})
+afterAll(() => {
+  if (savedSegmentTimeout === undefined) {
+    delete process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS']
+  } else {
+    process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS'] = savedSegmentTimeout
+  }
+})
+
 test('downloadCache uses the concurrent http-client for s3', async () => {
   const concurrentMock = jest.spyOn(
     downloadUtils,
@@ -90,8 +102,22 @@ test('downloadCache uses the concurrent http-client for s3', async () => {
 
   expect(concurrentMock).toHaveBeenCalledTimes(1)
   expect(concurrentMock).toHaveBeenCalledWith(archiveLocation, archivePath, {
-    timeoutInMs: 30000
+    timeoutInMs: 30000,
+    segmentTimeoutInMs: 600000
   })
+})
+
+test('downloadCache gives s3 the SEGMENT_DOWNLOAD_TIMEOUT_MINS budget', async () => {
+  const concurrentMock = jest
+    .spyOn(downloadUtils, 'downloadCacheHttpClientConcurrent')
+    .mockResolvedValue()
+  process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS'] = '3'
+  await downloadCache('s3', 'https://s3.test/download', '/foo/bar')
+  expect(concurrentMock).toHaveBeenCalledWith(
+    'https://s3.test/download',
+    '/foo/bar',
+    {timeoutInMs: 30000, segmentTimeoutInMs: 180000}
+  )
 })
 
 test('downloadCache fails for gcs without a token', async () => {

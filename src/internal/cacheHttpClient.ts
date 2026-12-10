@@ -29,6 +29,7 @@ import {
   downloadCacheStreamingGCP
 } from './downloadUtils.js'
 import {isSuccessStatusCode, retryTypedResponse} from './requestUtils.js'
+import {getDownloadOptions} from '../options.js'
 import {Storage} from '@google-cloud/storage'
 import {
   CommonsCommitCacheRequest,
@@ -273,7 +274,8 @@ export async function downloadCache(
         //   Math.min(numberOfConnections, 30)
         // )
         await downloadCacheHttpClientConcurrent(archiveLocation, archivePath, {
-          timeoutInMs: 30000
+          timeoutInMs: 30000,
+          segmentTimeoutInMs: getDownloadOptions().segmentTimeoutInMs
         })
       }
       break
