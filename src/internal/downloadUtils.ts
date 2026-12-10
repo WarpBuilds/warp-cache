@@ -1,5 +1,7 @@
 import * as core from '@actions/core'
 import {HttpClient, HttpClientResponse} from '@actions/http-client'
+import {IncomingMessage} from 'http'
+import {setTimeout as delay} from 'timers/promises'
 import {BlockBlobClient} from '@azure/storage-blob'
 import * as buffer from 'buffer'
 import * as fs from 'fs'
@@ -398,7 +400,12 @@ export function getDownloadCommandPipeForWget(
 // Newer download tech
 
 /**
- * Download the cache using the Actions toolkit http-client concurrently
+ * Download the cache using the Actions toolkit http-client concurrently, in
+ * 4 MiB ranges. A range is cut only when its bytes stop coming for
+ * options.timeoutInMs; a slow but steady range is left to finish, because a
+ * retry would only rejoin the store's slow first read of that object. A cut or
+ * dropped range resumes from the bytes it already has. The whole download gets
+ * options.segmentTimeoutInMs, after which it fails and the restore is a miss.
  *
  * @param archiveLocation the URL for the cache
  * @param archivePath the local path where the cache is saved
@@ -408,19 +415,21 @@ export async function downloadCacheHttpClientConcurrent(
   archivePath: fs.PathLike,
   options: DownloadOptions
 ): Promise<void> {
+  const stallMs = options.timeoutInMs ?? 30000
+  const budgetMs =
+    options.segmentTimeoutInMs && options.segmentTimeoutInMs > 0
+      ? options.segmentTimeoutInMs
+      : 600000
   const archiveDescriptor = await fs.promises.open(archivePath, 'w')
   const httpClient = new HttpClient('Warpbuilds/cache', undefined, {
-    socketTimeout: options.timeoutInMs,
+    socketTimeout: stallMs,
     keepAlive: true
   })
+  const run = new Run(httpClient, budgetMs)
+  let progress: DownloadProgress | undefined
   try {
     // Use Range request to get total file size (works with PresignGetObject URLs)
-    const res = await retryHttpClientResponse(
-      'downloadCacheMetadata',
-      async () => await httpClient.get(archiveLocation, {Range: 'bytes=0-0'})
-    )
-
-    const contentRange = res.message.headers['content-range']
+    const {contentRange, etag} = await probeSize(run, archiveLocation)
     if (!contentRange) {
       throw new Error(
         'Content-Range header not found - server may not support range requests'
@@ -441,148 +450,319 @@ export async function downloadCacheHttpClientConcurrent(
     if (Number.isNaN(length)) {
       throw new Error(`Could not interpret Content-Length: ${length}`)
     }
+    await archiveDescriptor.truncate(length)
 
-    const downloads: {
-      offset: number
-      promiseGetter: () => Promise<DownloadSegment>
-    }[] = []
     const blockSize = 4 * 1024 * 1024
-
-    for (let offset = 0; offset < length; offset += blockSize) {
-      const count = Math.min(blockSize, length - offset)
-      downloads.push({
-        offset,
-        promiseGetter: async () => {
-          return await downloadSegmentRetry(
-            httpClient,
-            archiveLocation,
-            offset,
-            count
-          )
-        }
-      })
-    }
-
-    // reverse to use .pop instead of .shift
-    downloads.reverse()
-    let actives = 0
+    let next = 0
     let bytesDownloaded = 0
-    const progress = new DownloadProgress(length)
+    progress = new DownloadProgress(length)
     progress.startDisplayTimer()
     const progressFn = progress.onProgress()
 
-    const activeDownloads: {[offset: number]: Promise<DownloadSegment>} = []
-    let nextDownload:
-      | {offset: number; promiseGetter: () => Promise<DownloadSegment>}
-      | undefined
-
-    const waitAndWrite: () => Promise<void> = async () => {
-      const segment = await Promise.race(Object.values(activeDownloads))
-      await archiveDescriptor.write(
-        segment.buffer,
-        0,
-        segment.count,
-        segment.offset
-      )
-      actives--
-      delete activeDownloads[segment.offset]
-      bytesDownloaded += segment.count
-      progressFn({loadedBytes: bytesDownloaded})
-    }
-
-    while ((nextDownload = downloads.pop())) {
-      activeDownloads[nextDownload.offset] = nextDownload.promiseGetter()
-      actives++
-
-      if (actives >= (options.downloadConcurrency ?? 10)) {
-        await waitAndWrite()
+    const range: RangeContext = {
+      run,
+      archiveLocation,
+      etag,
+      fd: archiveDescriptor,
+      length,
+      stallMs,
+      onBytes: n => {
+        bytesDownloaded += n
+        progressFn({loadedBytes: bytesDownloaded})
       }
     }
-
-    while (actives > 0) {
-      await waitAndWrite()
+    const worker = async (): Promise<void> => {
+      while (!run.failure && next < length) {
+        const offset = next
+        next += blockSize
+        await downloadRange(range, offset, Math.min(blockSize, length - offset))
+      }
     }
-
-    progress.stopDisplayTimer()
+    const workers = Math.min(
+      options.downloadConcurrency ?? 10,
+      Math.ceil(length / blockSize)
+    )
+    await Promise.all(
+      Array.from({length: workers}, async () =>
+        worker().catch(err => run.fail(err))
+      )
+    )
+    if (run.failure) throw run.failure
+    if (bytesDownloaded !== length) {
+      throw new Error(
+        `Cache download ended with ${bytesDownloaded} of ${length} bytes`
+      )
+    }
+    if (run.resumed > 0) {
+      core.info(
+        `Cache download resumed ${run.resumed} time(s) after a stalled or dropped connection`
+      )
+    }
   } finally {
+    progress?.stopDisplayTimer()
+    run.close()
     httpClient.dispose()
     await archiveDescriptor.close()
   }
 }
 
-async function downloadSegmentRetry(
-  httpClient: HttpClient,
-  archiveLocation: string,
-  offset: number,
-  count: number
-): Promise<DownloadSegment> {
-  const retries = 5
-  let failures = 0
+/**
+ * One download's shared state: its deadline, the bodies being read, and the
+ * first failure. A failure, or the deadline, closes every connection and ends
+ * every sleep, so the download ends without waiting on its slowest request.
+ */
+class Run {
+  failure: Error | undefined
+  resumed = 0
+  readonly live = new Set<IncomingMessage>()
+  private readonly ended = new AbortController()
+  private readonly timer: NodeJS.Timeout
 
-  while (true) {
+  constructor(
+    private readonly httpClient: HttpClient,
+    budgetMs: number
+  ) {
+    // setTimeout can't wait longer than 2^31-1 ms.
+    this.timer = setTimeout(
+      () =>
+        this.fail(
+          new Error(
+            `Cache download did not finish within ${Math.round(budgetMs / 1000)} s`
+          )
+        ),
+      Math.min(budgetMs, 2 ** 31 - 1)
+    )
+  }
+
+  // Disposing the client destroys its sockets, so requests still waiting for
+  // headers fail too. Behind a proxy it can't reach them; they end at their
+  // socket timeout.
+  fail(err: Error): void {
+    if (this.failure) return
+    this.failure = err
+    for (const m of this.live) m.destroy()
+    this.httpClient.dispose()
+    this.ended.abort()
+  }
+
+  close(): void {
+    clearTimeout(this.timer)
+  }
+
+  // Waits ms, or less if the download fails first.
+  async sleep(ms: number): Promise<void> {
+    await delay(ms, undefined, {signal: this.ended.signal}).catch(
+      () => undefined
+    )
+  }
+
+  async get(
+    url: string,
+    range: string,
+    etag?: string
+  ): Promise<HttpClientResponse> {
+    const headers: {[header: string]: string} = {Range: range}
+    if (etag) headers['If-Match'] = etag
+    return await this.httpClient.get(url, headers)
+  }
+}
+
+/**
+ * Asks for the first byte to learn the archive's size and version, retrying a
+ * few times, and returns its Content-Range and ETag headers. Only the headers
+ * are read.
+ */
+async function probeSize(
+  run: Run,
+  url: string
+): Promise<{contentRange?: string; etag?: string}> {
+  for (let attempt = 1; ; attempt++) {
     try {
-      const timeout = 30000
-      const result = await promiseWithTimeout(
-        timeout,
-        downloadSegment(httpClient, archiveLocation, offset, count)
-      )
-      if (typeof result === 'string') {
-        throw new Error('downloadSegmentRetry failed due to timeout')
+      const res = await run.get(url, 'bytes=0-0')
+      res.message.destroy()
+      const status = res.message.statusCode ?? 0
+      if (retryable(status) && attempt >= 3) {
+        throw fatal(`Cache size request answered ${status}`)
       }
-
-      return result
+      if (!retryable(status)) {
+        return {
+          contentRange: res.message.headers['content-range'],
+          etag: res.message.headers['etag']
+        }
+      }
+      core.debug(`Cache size request attempt ${attempt} answered ${status}`)
     } catch (err) {
-      if (failures >= retries) {
-        throw err
-      }
-
-      failures++
+      if (run.failure || err.fatal || attempt >= 3) throw run.failure ?? err
+      core.debug(`Cache size request attempt ${attempt}: ${err.message}`)
     }
+    await run.sleep(5000)
   }
 }
 
-async function downloadSegment(
-  httpClient: HttpClient,
-  archiveLocation: string,
+interface RangeContext {
+  run: Run
+  archiveLocation: string
+  // The archive's version from the size probe: every range must be of it.
+  etag?: string
+  fd: fs.promises.FileHandle
+  length: number
+  stallMs: number
+  onBytes: (n: number) => void
+}
+
+// How long a range may go with no bytes at all, across its retries, before it
+// fails the download.
+const maxQuietMs = 120000
+
+/**
+ * Downloads bytes offset..offset+count-1 into the archive, resuming after a
+ * stall, a dropped connection or a server error until the range is whole.
+ */
+async function downloadRange(
+  c: RangeContext,
   offset: number,
   count: number
-): Promise<DownloadSegment> {
-  const partRes = await retryHttpClientResponse(
-    'downloadCachePart',
-    async () =>
-      await httpClient.get(archiveLocation, {
-        Range: `bytes=${offset}-${offset + count - 1}`
+): Promise<void> {
+  const end = offset + count - 1
+  let got = 0
+  let tries = 0
+  let quietSince = Date.now()
+  while (got < count) {
+    if (c.run.failure) throw c.run.failure
+    if (tries > 0) c.run.resumed++
+    tries++
+    const start = offset + got
+    let n = 0
+    try {
+      const res = await c.run.get(
+        c.archiveLocation,
+        `bytes=${start}-${end}`,
+        c.etag
+      )
+      const status = res.message.statusCode ?? 0
+      if (status !== 206) {
+        res.message.destroy()
+        if (status === 412) {
+          throw fatal('The cache archive changed while it was downloading')
+        }
+        if (!retryable(status)) {
+          throw fatal(`Cache range request answered ${status}`)
+        }
+        throw new Error(`Cache range request answered ${status}`)
+      }
+      const contentRange = res.message.headers['content-range'] ?? ''
+      if (contentRange !== `bytes ${start}-${end}/${c.length}`) {
+        res.message.destroy()
+        throw fatal(
+          `Cache range request for bytes ${start}-${end} answered "${contentRange}"`
+        )
+      }
+      n = await readBody(c, res.message, start, end - start + 1)
+    } catch (err) {
+      if (err.fatal || c.run.failure) throw c.run.failure ?? err
+      core.debug(`Cache range ${start}: ${err.message}`)
+    }
+    got += n
+    if (n > 0) {
+      quietSince = Date.now()
+      continue
+    }
+    if (Date.now() - quietSince >= maxQuietMs) {
+      throw new Error(
+        `Cache range at byte ${start} brought no data for ${Math.round(maxQuietMs / 1000)} s`
+      )
+    }
+    await c.run.sleep(Math.min(1000 * 2 ** Math.min(tries - 1, 3), 10000))
+  }
+}
+
+// Statuses worth asking again for: server errors and throttling.
+function retryable(status: number): boolean {
+  return status >= 500 || status === 429 || status === 408
+}
+
+// An error that retrying the range can't fix: it fails the whole download.
+function fatal(message: string): Error {
+  return Object.assign(new Error(message), {fatal: true})
+}
+
+/**
+ * Writes the body into the archive at position as it arrives and returns how
+ * many bytes it wrote. The body is closed when no bytes come for stallMs; what
+ * came before that is kept. A body longer than expected fails the download.
+ */
+async function readBody(
+  c: RangeContext,
+  msg: IncomingMessage,
+  position: number,
+  expected: number
+): Promise<number> {
+  c.run.live.add(msg)
+  if (c.run.failure) msg.destroy()
+  let n = 0
+  let writes: Promise<unknown> = Promise.resolve()
+  let writeError: Error | undefined
+  let timer: NodeJS.Timeout | undefined
+  const arm = (): void => {
+    clearTimeout(timer)
+    timer = setTimeout(
+      () => msg.destroy(new Error('no bytes came in time')),
+      c.stallMs
+    )
+  }
+  try {
+    await new Promise<void>(resolve => {
+      arm()
+      msg.on('data', (chunk: Buffer) => {
+        if (n + chunk.length > expected) {
+          writeError ??= fatal(
+            `Cache range at byte ${position} sent more than ${expected} bytes`
+          )
+          msg.destroy()
+          return
+        }
+        const at = position + n
+        n += chunk.length
+        writes = writes
+          .then(async () => {
+            if (!c.run.failure) await writeAll(c.fd, chunk, at)
+          })
+          .catch(err => {
+            writeError ??= fatal(`Writing the cache archive: ${err.message}`)
+            msg.destroy()
+          })
+        c.onBytes(chunk.length)
+        arm()
       })
-  )
-
-  if (!partRes.readBodyBuffer) {
-    throw new Error('Expected HttpClientResponse to implement readBodyBuffer')
+      msg.on('close', () => resolve())
+      msg.on('error', err =>
+        core.debug(`Cache range ${position}: ${err.message}`)
+      )
+    })
+  } finally {
+    clearTimeout(timer)
+    c.run.live.delete(msg)
   }
-
-  return {
-    offset,
-    count,
-    buffer: await partRes.readBodyBuffer()
-  }
+  await writes
+  if (writeError) throw writeError
+  return n
 }
 
-interface DownloadSegment {
-  offset: number
-  count: number
-  buffer: Buffer
-}
-
-const promiseWithTimeout = async <T>(
-  timeoutMs: number,
-  promise: Promise<T>
-): Promise<T | string> => {
-  let timeoutHandle: NodeJS.Timeout
-  const timeoutPromise = new Promise<string>(resolve => {
-    timeoutHandle = setTimeout(() => resolve('timeout'), timeoutMs)
-  })
-
-  return Promise.race([promise, timeoutPromise]).then(result => {
-    clearTimeout(timeoutHandle)
-    return result
-  })
+// Writes all of buffer at position, however many writes that takes.
+async function writeAll(
+  fd: fs.promises.FileHandle,
+  buffer: Buffer,
+  position: number
+): Promise<void> {
+  let done = 0
+  while (done < buffer.length) {
+    const {bytesWritten} = await fd.write(
+      buffer,
+      done,
+      buffer.length - done,
+      position + done
+    )
+    if (bytesWritten <= 0) throw new Error('the write made no progress')
+    done += bytesWritten
+  }
 }

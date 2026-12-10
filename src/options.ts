@@ -61,9 +61,10 @@ export interface DownloadOptions {
   timeoutInMs?: number
 
   /**
-   * Time after which a segment download should be aborted if stuck
+   * Time after which a segment download should be aborted if stuck. For
+   * caches on S3 or R2 it limits the whole download instead.
    *
-   * @default 3600000
+   * @default 600000
    */
   segmentTimeoutInMs?: number
 

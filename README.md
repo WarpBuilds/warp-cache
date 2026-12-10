@@ -45,4 +45,6 @@ A cache gets downloaded in multiple segments of fixed sizes. Sometimes, a segmen
 
 Default value of this timeout is 10 minutes and can be customized by specifying an environment variable named `SEGMENT_DOWNLOAD_TIMEOUT_MINS` with timeout value in minutes.
 
+For caches stored on S3 or R2 this is a limit on the whole download. Within it, a segment is cut only when its bytes stop coming for 30 seconds, and a cut or dropped segment resumes from the bytes it already has, so a slow but steady segment is left to finish. A value of 0 or less keeps the 10 minute default.
+
 
