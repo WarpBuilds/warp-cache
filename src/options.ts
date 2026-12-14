@@ -63,7 +63,7 @@ export interface DownloadOptions {
   /**
    * Time after which a segment download should be aborted if stuck
    *
-   * @default 3600000
+   * @default 600000
    */
   segmentTimeoutInMs?: number
 

@@ -46,6 +46,14 @@ import {BlockBlobClient} from '@azure/storage-blob'
 
 const versionSalt = '1.0'
 
+// The limit on a whole S3/R2 download, in WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS.
+// SEGMENT_DOWNLOAD_TIMEOUT_MINS was never read for S3/R2, so values set for it
+// don't apply here. Unset or 0 keeps the 10 minute default.
+function getDownloadTimeoutMs(): number | undefined {
+  const mins = Number(process.env['WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS'])
+  return mins > 0 && isFinite(mins) ? mins * 60 * 1000 : undefined
+}
+
 function getCacheApiUrl(resource: string): string {
   const baseUrl: string =
     process.env['WARPBUILD_CACHE_URL'] ?? 'https://cache.warpbuild.com'
@@ -273,7 +281,8 @@ export async function downloadCache(
         //   Math.min(numberOfConnections, 30)
         // )
         await downloadCacheHttpClientConcurrent(archiveLocation, archivePath, {
-          timeoutInMs: 30000
+          timeoutInMs: 30000,
+          segmentTimeoutInMs: getDownloadTimeoutMs()
         })
       }
       break
