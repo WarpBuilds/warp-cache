@@ -29,7 +29,6 @@ import {
   downloadCacheStreamingGCP
 } from './downloadUtils.js'
 import {isSuccessStatusCode, retryTypedResponse} from './requestUtils.js'
-import {getDownloadOptions} from '../options.js'
 import {Storage} from '@google-cloud/storage'
 import {
   CommonsCommitCacheRequest,
@@ -46,6 +45,14 @@ import {OAuth2Client} from 'google-auth-library'
 import {BlockBlobClient} from '@azure/storage-blob'
 
 const versionSalt = '1.0'
+
+// The limit on a whole S3/R2 download, in WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS.
+// SEGMENT_DOWNLOAD_TIMEOUT_MINS was never read for S3/R2, so values set for it
+// don't apply here. Unset or 0 keeps the 10 minute default.
+function getDownloadTimeoutMs(): number | undefined {
+  const mins = Number(process.env['WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS'])
+  return mins > 0 && isFinite(mins) ? mins * 60 * 1000 : undefined
+}
 
 function getCacheApiUrl(resource: string): string {
   const baseUrl: string =
@@ -275,7 +282,7 @@ export async function downloadCache(
         // )
         await downloadCacheHttpClientConcurrent(archiveLocation, archivePath, {
           timeoutInMs: 30000,
-          segmentTimeoutInMs: getDownloadOptions().segmentTimeoutInMs
+          segmentTimeoutInMs: getDownloadTimeoutMs()
         })
       }
       break

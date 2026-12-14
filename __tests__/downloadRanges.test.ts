@@ -417,6 +417,16 @@ test('a size probe that keeps failing reports its status', async () => {
   ).rejects.toThrow('Cache size request answered 503')
 }, 20000)
 
+test('a refused size probe reports its status', async () => {
+  fake = await fakeServer(fast, res => answer(res, 403))
+  await expect(
+    downloadCacheHttpClientConcurrent(fake.url, archive, {
+      timeoutInMs: 300,
+      segmentTimeoutInMs: 10000
+    })
+  ).rejects.toThrow('Cache size request answered 403')
+}, 15000)
+
 test('a stalled range is cut even when the server never closes', async () => {
   // A raw server that leaves its side open after the client half-closes, so
   // only the stall timer can end the stalled body.

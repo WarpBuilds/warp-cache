@@ -581,14 +581,14 @@ async function probeSize(
       const res = await run.get(url, 'bytes=0-0')
       res.message.destroy()
       const status = res.message.statusCode ?? 0
-      if (retryable(status) && attempt >= 3) {
-        throw fatal(`Cache size request answered ${status}`)
-      }
-      if (!retryable(status)) {
+      if (status === 200 || status === 206) {
         return {
           contentRange: res.message.headers['content-range'],
           etag: res.message.headers['etag']
         }
+      }
+      if (!retryable(status) || attempt >= 3) {
+        throw fatal(`Cache size request answered ${status}`)
       }
       core.debug(`Cache size request attempt ${attempt} answered ${status}`)
     } catch (err) {

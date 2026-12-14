@@ -1,4 +1,7 @@
-import {downloadCache, getCacheVersion} from '../src/internal/cacheHttpClient.js'
+import {
+  downloadCache,
+  getCacheVersion
+} from '../src/internal/cacheHttpClient.js'
 import {CompressionMethod} from '../src/internal/constants.js'
 import * as downloadUtils from '../src/internal/downloadUtils.js'
 
@@ -77,16 +80,19 @@ test('getCacheVersion drops the architecture when cross-arch is on', async () =>
   )
 })
 
-const savedSegmentTimeout = process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS']
+const timeoutVars = [
+  'SEGMENT_DOWNLOAD_TIMEOUT_MINS',
+  'WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS'
+]
+const savedTimeouts = timeoutVars.map(v => process.env[v])
 beforeEach(() => {
-  delete process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS']
+  for (const v of timeoutVars) delete process.env[v]
 })
 afterAll(() => {
-  if (savedSegmentTimeout === undefined) {
-    delete process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS']
-  } else {
-    process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS'] = savedSegmentTimeout
-  }
+  timeoutVars.forEach((v, i) => {
+    if (savedTimeouts[i] === undefined) delete process.env[v]
+    else process.env[v] = savedTimeouts[i]
+  })
 })
 
 test('downloadCache uses the concurrent http-client for s3', async () => {
@@ -103,17 +109,24 @@ test('downloadCache uses the concurrent http-client for s3', async () => {
   expect(concurrentMock).toHaveBeenCalledTimes(1)
   expect(concurrentMock).toHaveBeenCalledWith(archiveLocation, archivePath, {
     timeoutInMs: 30000,
-    segmentTimeoutInMs: 600000
+    segmentTimeoutInMs: undefined
   })
 })
 
-test('downloadCache gives s3 the SEGMENT_DOWNLOAD_TIMEOUT_MINS budget', async () => {
+test('downloadCache limits s3 by WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS, not SEGMENT_DOWNLOAD_TIMEOUT_MINS', async () => {
   const concurrentMock = jest
     .spyOn(downloadUtils, 'downloadCacheHttpClientConcurrent')
     .mockResolvedValue()
-  process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS'] = '3'
+  process.env['SEGMENT_DOWNLOAD_TIMEOUT_MINS'] = '2'
   await downloadCache('s3', 'https://s3.test/download', '/foo/bar')
-  expect(concurrentMock).toHaveBeenCalledWith(
+  expect(concurrentMock).toHaveBeenLastCalledWith(
+    'https://s3.test/download',
+    '/foo/bar',
+    {timeoutInMs: 30000, segmentTimeoutInMs: undefined}
+  )
+  process.env['WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS'] = '3'
+  await downloadCache('s3', 'https://s3.test/download', '/foo/bar')
+  expect(concurrentMock).toHaveBeenLastCalledWith(
     'https://s3.test/download',
     '/foo/bar',
     {timeoutInMs: 30000, segmentTimeoutInMs: 180000}
@@ -140,7 +153,10 @@ test('downloadCache does nothing for an unknown provider', async () => {
     downloadUtils,
     'downloadCacheHttpClientConcurrent'
   )
-  const multipartGCPMock = jest.spyOn(downloadUtils, 'downloadCacheMultipartGCP')
+  const multipartGCPMock = jest.spyOn(
+    downloadUtils,
+    'downloadCacheMultipartGCP'
+  )
 
   await downloadCache('nope', 'https://example.test/x', '/foo/bar')
 
