@@ -232,8 +232,17 @@ export async function getCacheEntry(
   }
 
   const cacheResult = response.result
+  const entry = cacheResult?.cache_entry
   core.debug(`Cache Result:`)
-  core.debug(JSON.stringify(cacheResult))
+  core.debug(
+    JSON.stringify({
+      provider: cacheResult?.provider,
+      cache_user_given_key: entry?.cache_user_given_key,
+      cache_version: entry?.cache_version,
+      cache_key: entry?.cache_key,
+      id: entry?.id
+    })
+  )
 
   return cacheResult
 }

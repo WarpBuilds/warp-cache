@@ -1,9 +1,13 @@
+import * as core from '@actions/core'
+import {HttpClient} from '@actions/http-client'
 import {
   downloadCache,
+  getCacheEntry,
   getCacheVersion
 } from '../src/internal/cacheHttpClient.js'
 import {CompressionMethod} from '../src/internal/constants.js'
 import * as downloadUtils from '../src/internal/downloadUtils.js'
+import {CommonsGetCacheResponse} from '../src/internal/warpcache-ts-sdk/index.js'
 
 jest.mock('../src/internal/downloadUtils')
 
@@ -78,6 +82,45 @@ test('getCacheVersion drops the architecture when cross-arch is on', async () =>
   expect(getCacheVersion(['node_modules'], undefined, true, true)).not.toEqual(
     getCacheVersion(['node_modules'], undefined, true, false)
   )
+})
+
+describe('getCacheEntry', () => {
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  const url = 'https://storage.test/cache'
+  const token = 'private-token'
+  test.each<CommonsGetCacheResponse>([
+    {provider: 's3', s3: {pre_signed_url: `${url}?X-Amz-Signature=${token}`}},
+    {provider: 'r2', s3: {pre_signed_url: `${url}?token=${token}`}},
+    {
+      provider: 'gcs',
+      gcs: {
+        pre_signed_url: `${url}?X-Goog-Signature=${token}`,
+        short_lived_token: {access_token: token}
+      }
+    },
+    {
+      provider: 'azure_blob',
+      azure_blob: {pre_signed_url: `${url}?sig=${token}`}
+    }
+  ])('logs the matched key without $provider credentials', async response => {
+    const debug = jest.spyOn(core, 'debug').mockImplementation(() => {})
+    jest.spyOn(HttpClient.prototype, 'postJson').mockResolvedValueOnce({
+      statusCode: 200,
+      headers: {},
+      result: {...response, cache_entry: {cache_user_given_key: 'node-old'}}
+    })
+
+    await getCacheEntry('node-new', ['node-'], ['node_modules'])
+
+    const logs = debug.mock.calls.flat().join('\n')
+    expect(logs).toContain('Cache Result:')
+    expect(logs).toContain('node-old')
+    expect(logs).not.toContain(url)
+    expect(logs).not.toContain(token)
+  })
 })
 
 const timeoutVars = [
