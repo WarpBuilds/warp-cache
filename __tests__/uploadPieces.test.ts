@@ -182,11 +182,18 @@ test('each worker reads its pieces into one buffer of its own', async () => {
   fs.writeFileSync(archive, body)
   fake = await putServer(40, 10)
   const pieceSize = Math.ceil(body.length / 40)
-  const allocUnsafe = jest.spyOn(Buffer, 'allocUnsafe')
+  // Count only the uploader's own buffers: Node's HTTP stack allocates others
+  // of the same size on some versions.
+  const allocUnsafe = Buffer.allocUnsafe.bind(Buffer)
+  let fromUploader = 0
+  jest.spyOn(Buffer, 'allocUnsafe').mockImplementation((size: number) => {
+    if (size === pieceSize && /uploadUtils/.test(new Error().stack ?? '')) {
+      fromUploader++
+    }
+    return allocUnsafe(size)
+  })
   await uploadFileToS3(fake.urls, archive, false, 4)
-  expect(
-    allocUnsafe.mock.calls.filter(([size]) => size === pieceSize).length
-  ).toBe(4)
+  expect(fromUploader).toBe(4)
   expect(Buffer.compare(bodiesOf(fake, 40), body)).toBe(0)
 })
 
