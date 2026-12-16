@@ -4,7 +4,10 @@ import * as http from 'http'
 import * as os from 'os'
 import * as path from 'path'
 import * as net from 'net'
-import {downloadCacheHttpClientConcurrent} from '../src/internal/downloadUtils.js'
+import {
+  downloadCacheChunksConcurrent,
+  downloadCacheHttpClientConcurrent
+} from '../src/internal/downloadUtils.js'
 
 const MiB = 1024 * 1024
 // Three 4 MiB ranges and a short tail.
@@ -464,4 +467,199 @@ test('a stalled range is cut even when the server never closes', async () => {
   } finally {
     server.close()
   }
+})
+
+// Chunks of different sizes, as the cache service lists them: two that span
+// several ranges, one exactly a range long, and a short last one.
+const chunkBodies = [5 * MiB + 3, 4 * MiB, 9 * MiB + 5, 300 * 1024 + 1].map(n =>
+  crypto.randomBytes(n)
+)
+
+type ChunkHandler = (
+  chunk: number,
+  start: number,
+  end: number,
+  res: http.ServerResponse
+) => void
+
+interface ChunkFake {
+  urls: string[]
+  requests: {chunk: number; start: number; ifMatch?: string}[]
+  maxInFlight: () => number
+  close: () => Promise<void>
+}
+
+// Serves each body at its own path, with a query like a signed URL's.
+async function chunkServer(
+  bodies: Buffer[],
+  handler: ChunkHandler = (chunk, start, end, res) =>
+    res.end(bodies[chunk].subarray(start, end + 1))
+): Promise<ChunkFake> {
+  const requests: ChunkFake['requests'] = []
+  const sockets = new Set<net.Socket>()
+  let inFlight = 0
+  let maxInFlight = 0
+  const server = http.createServer((req, res) => {
+    const chunk = Number(/^\/c\/(\d+)\?/.exec(req.url ?? '')?.[1])
+    const m = /bytes=(\d+)-(\d+)/.exec(req.headers.range ?? '')
+    if (!(chunk in bodies) || !m) {
+      res.statusCode = 400
+      res.end()
+      return
+    }
+    const size = bodies[chunk].length
+    const start = Number(m[1])
+    const end = Math.min(Number(m[2]), size - 1)
+    requests.push({chunk, start, ifMatch: req.headers['if-match']})
+    inFlight++
+    maxInFlight = Math.max(maxInFlight, inFlight)
+    res.on('close', () => inFlight--)
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`)
+    res.setHeader('Content-Length', String(end - start + 1))
+    res.statusCode = 206
+    handler(chunk, start, end, res)
+  })
+  server.on('connection', s => {
+    sockets.add(s)
+    s.on('close', () => sockets.delete(s))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const {port} = server.address() as net.AddressInfo
+  return {
+    urls: bodies.map((_, i) => `http://127.0.0.1:${port}/c/${i}?verify=t`),
+    requests,
+    maxInFlight: () => maxInFlight,
+    close: async () => {
+      for (const s of sockets) s.destroy()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  }
+}
+
+let chunkFake: ChunkFake | undefined
+afterEach(async () => {
+  await chunkFake?.close()
+  chunkFake = undefined
+})
+
+// The chunks as downloadCacheChunks hands them over, numbered from 1.
+function listed(
+  fake: ChunkFake,
+  bodies = chunkBodies
+): {url: string; size: number; chunk: number}[] {
+  return bodies.map((b, i) => ({
+    url: fake.urls[i],
+    size: b.length,
+    chunk: i + 1
+  }))
+}
+
+function startsOf(fake: ChunkFake, chunk: number): number[] {
+  return fake.requests
+    .filter(r => r.chunk === chunk)
+    .map(r => r.start)
+    .sort((a, b) => a - b)
+}
+
+test('a chunked download writes every chunk at its offset', async () => {
+  chunkFake = await chunkServer(chunkBodies)
+  await downloadCacheChunksConcurrent(listed(chunkFake), archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 10000
+  })
+  expect(
+    Buffer.compare(fs.readFileSync(archive), Buffer.concat(chunkBodies))
+  ).toBe(0)
+  // One request per chunk, no size probe, no If-Match.
+  for (let i = 0; i < chunkBodies.length; i++) {
+    expect(startsOf(chunkFake, i)).toEqual([0])
+  }
+  expect(chunkFake.requests.map(r => r.ifMatch)).toEqual(
+    Array(chunkBodies.length).fill(undefined)
+  )
+})
+
+test('the chunks share about ten connections', async () => {
+  const bodies = Array.from({length: 30}, (_, i) =>
+    crypto.randomBytes(64 * 1024 + i)
+  )
+  chunkFake = await chunkServer(bodies, (chunk, start, end, res) => {
+    setTimeout(() => res.end(bodies[chunk].subarray(start, end + 1)), 100)
+  })
+  await downloadCacheChunksConcurrent(listed(chunkFake, bodies), archive, {
+    timeoutInMs: 1000,
+    segmentTimeoutInMs: 10000
+  })
+  expect(Buffer.compare(fs.readFileSync(archive), Buffer.concat(bodies))).toBe(
+    0
+  )
+  expect(chunkFake.maxInFlight()).toBe(10)
+})
+
+test('a chunk dropped mid-body resumes at its offset', async () => {
+  let dropped = false
+  chunkFake = await chunkServer(chunkBodies, (chunk, start, end, res) => {
+    if (chunk === 2 && start === 0 && !dropped) {
+      dropped = true
+      res.write(chunkBodies[2].subarray(0, 5 * MiB), () =>
+        res.socket?.destroy()
+      )
+      return
+    }
+    res.end(chunkBodies[chunk].subarray(start, end + 1))
+  })
+  await downloadCacheChunksConcurrent(listed(chunkFake), archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 10000
+  })
+  expect(
+    Buffer.compare(fs.readFileSync(archive), Buffer.concat(chunkBodies))
+  ).toBe(0)
+  expect(startsOf(chunkFake, 2)).toEqual([0, 5 * MiB])
+})
+
+test('a chunk whose size is not the listed one fails the download', async () => {
+  chunkFake = await chunkServer(chunkBodies)
+  const chunks = listed(chunkFake)
+  chunks[3].size += 10
+  const real = chunkBodies[3].length
+  await expect(
+    downloadCacheChunksConcurrent(chunks, archive, {
+      timeoutInMs: 300,
+      segmentTimeoutInMs: 10000
+    })
+  ).rejects.toThrow(
+    `Cache chunk 4 range request for bytes 0-${real + 9} answered "bytes 0-${real - 1}/${real}"`
+  )
+})
+
+test('a refused chunk fails the download at once', async () => {
+  chunkFake = await chunkServer(chunkBodies, (chunk, start, end, res) => {
+    if (chunk === 1) return answer(res, 403)
+    res.end(chunkBodies[chunk].subarray(start, end + 1))
+  })
+  const began = Date.now()
+  await expect(
+    downloadCacheChunksConcurrent(listed(chunkFake), archive, {
+      timeoutInMs: 5000,
+      segmentTimeoutInMs: 60000
+    })
+  ).rejects.toThrow('Cache chunk 2 range request answered 403')
+  expect(Date.now() - began).toBeLessThan(3000)
+})
+
+test('a chunked download is bounded by the whole-download budget', async () => {
+  // The last chunk's requests are never answered.
+  chunkFake = await chunkServer(chunkBodies, (chunk, start, end, res) => {
+    if (chunk === 3) return
+    res.end(chunkBodies[chunk].subarray(start, end + 1))
+  })
+  const began = Date.now()
+  await expect(
+    downloadCacheChunksConcurrent(listed(chunkFake), archive, {
+      timeoutInMs: 5000,
+      segmentTimeoutInMs: 1000
+    })
+  ).rejects.toThrow('did not finish within 1 s')
+  expect(Date.now() - began).toBeLessThan(2000)
 })

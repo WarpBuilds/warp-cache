@@ -18,6 +18,9 @@ export const $commons_GetCacheRequest = {
             type: 'string',
             isRequired: true,
         },
+        chunked: {
+            type: 'boolean',
+        },
         provider: {
             type: 'string',
         },

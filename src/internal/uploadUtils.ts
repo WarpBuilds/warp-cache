@@ -61,62 +61,77 @@ async function uploadChunk(
   }
 }
 
+// Each piece is read into memory before its PUT, so a big piece lowers how many are in flight.
+const maxConcurrentUploads = 16
+const maxInFlightBytes = 512 * 1024 * 1024
+
+/** How many pieces of pieceSize bytes uploadFileToS3 sends at once. */
+export function uploadConcurrency(pieceSize: number, pieces: number): number {
+  return Math.max(
+    1,
+    Math.min(
+      maxConcurrentUploads,
+      pieces,
+      Math.floor(maxInFlightBytes / Math.max(pieceSize, 1))
+    )
+  )
+}
+
 export async function uploadFileToS3(
   preSignedURLs: string[],
   archivePath: string
 ): Promise<InternalS3CompletedPart[]> {
   const fileSize = utils.getArchiveFileSizeInBytes(archivePath)
   const numberOfChunks = preSignedURLs.length
-
-  let concurrency = 4
-  // Adjust concurrency based on the number of cpu cores
-  if (os.cpus().length > 4) {
-    concurrency = 8
-  }
+  const chunkSize = Math.ceil(fileSize / numberOfChunks)
+  const concurrency = uploadConcurrency(chunkSize, numberOfChunks)
 
   const fd = fs.openSync(archivePath, 'r')
 
-  core.debug(`Awaiting all uploads with concurrency limit of ${concurrency}`)
-  let offset = 0
+  core.debug(
+    `Uploading ${numberOfChunks} pieces, ${concurrency} at a time`
+  )
 
-  const completedParts: InternalS3CompletedPart[] = []
+  // A worker takes the next piece as soon as its last one is done. After a failure no
+  // new piece starts, and the pieces in flight finish before the file is closed.
+  const completedParts: InternalS3CompletedPart[] = new Array(numberOfChunks)
+  let next = 0
+  let failure: unknown
+  const worker = async (): Promise<void> => {
+    while (failure === undefined && next < numberOfChunks) {
+      const chunkIndex = next++
+      const start = chunkIndex * chunkSize
+      const end = start + chunkSize - 1
+      try {
+        completedParts[chunkIndex] = await uploadChunk(
+          preSignedURLs[chunkIndex],
+          () =>
+            fs
+              .createReadStream(archivePath, {
+                fd,
+                start,
+                end,
+                autoClose: false
+              })
+              .on('error', error => {
+                core.debug(JSON.stringify(error))
+                throw new Error(
+                  `Cache upload failed because file read failed with ${error.message}`
+                )
+              }),
+          chunkIndex + 1,
+          start,
+          end
+        )
+      } catch (error) {
+        failure ??= error
+      }
+    }
+  }
 
   try {
-    for (let i = 0; i < numberOfChunks; i += concurrency) {
-      const batch = preSignedURLs
-        .slice(i, i + concurrency)
-        .map(async (presignedURL, index) => {
-          const chunkIndex = i + index
-          const chunkSize = Math.ceil(fileSize / numberOfChunks)
-          const start = offset
-          const end = offset + chunkSize - 1
-          offset += chunkSize
-
-          return uploadChunk(
-            presignedURL,
-            () =>
-              fs
-                .createReadStream(archivePath, {
-                  fd,
-                  start,
-                  end,
-                  autoClose: false
-                })
-                .on('error', error => {
-                  core.debug(JSON.stringify(error))
-                  throw new Error(
-                    `Cache upload failed because file read failed with ${error.message}`
-                  )
-                }),
-            chunkIndex + 1,
-            start,
-            end
-          )
-        })
-
-      const batchResults = await Promise.all(batch)
-      completedParts.push(...batchResults)
-    }
+    await Promise.all(Array.from({length: concurrency}, worker))
+    if (failure !== undefined) throw failure
     return completedParts
   } finally {
     fs.closeSync(fd)

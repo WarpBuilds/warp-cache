@@ -22,6 +22,12 @@
 export interface CommonsS3ReserveCacheResponse {
     /**
      * 
+     * @type {boolean}
+     * @memberof CommonsS3ReserveCacheResponse
+     */
+    'chunked'?: boolean;
+    /**
+     * 
      * @type {Array<string>}
      * @memberof CommonsS3ReserveCacheResponse
      */

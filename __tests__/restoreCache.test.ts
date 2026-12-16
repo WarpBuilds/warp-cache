@@ -287,3 +287,101 @@ test('restore with dry run', async () => {
   })
   expect(downloadCacheMock).toHaveBeenCalledTimes(0)
 })
+
+const chunks = [
+  {url: 'https://cdn.test/1', size: 3},
+  {url: 'https://cdn.test/2', size: 1}
+]
+
+function chunkedEntry(userGivenKey: string): CommonsGetCacheResponse {
+  return {
+    provider: 'r2',
+    cache_entry: {cache_user_given_key: userGivenKey},
+    s3: {pre_signed_url: '', chunks}
+  }
+}
+
+function restoreSetup(entry: CommonsGetCacheResponse): {
+  archivePath: string
+  downloadCacheMock: jest.SpyInstance
+  downloadChunksMock: jest.SpyInstance
+  extractTarMock: jest.SpyInstance
+} {
+  jest.spyOn(cacheHttpClient, 'getCacheEntry').mockResolvedValueOnce(entry)
+  jest.spyOn(cacheUtils, 'createTempDirectory').mockResolvedValue('/foo/bar')
+  jest
+    .spyOn(cacheUtils, 'getCompressionMethod')
+    .mockResolvedValue(CompressionMethod.Zstd)
+  jest.spyOn(cacheUtils, 'getArchiveFileSizeInBytes').mockReturnValue(4)
+  return {
+    archivePath: path.join('/foo/bar', CacheFilename.Zstd),
+    downloadCacheMock: jest.spyOn(cacheHttpClient, 'downloadCache'),
+    downloadChunksMock: jest.spyOn(cacheHttpClient, 'downloadCacheChunks'),
+    extractTarMock: jest.spyOn(tar, 'extractTar')
+  }
+}
+
+test('restore of a chunked entry downloads its chunks', async () => {
+  const key = 'node-test'
+  const {archivePath, downloadCacheMock, downloadChunksMock, extractTarMock} =
+    restoreSetup(chunkedEntry(key))
+
+  expect(await restoreCache(['node_modules'], key)).toBe(key)
+  expect(downloadChunksMock).toHaveBeenCalledWith(chunks, archivePath)
+  expect(downloadCacheMock).toHaveBeenCalledTimes(0)
+  expect(extractTarMock).toHaveBeenCalledWith(
+    archivePath,
+    CompressionMethod.Zstd
+  )
+})
+
+test('a chunked download that fails is a cache miss', async () => {
+  const key = 'node-test'
+  const infoMock = jest.spyOn(core, 'info')
+  const {downloadChunksMock, extractTarMock} = restoreSetup(chunkedEntry(key))
+  downloadChunksMock.mockRejectedValueOnce(
+    new Error('Cache range request answered 403')
+  )
+
+  expect(await restoreCache(['node_modules'], key)).toBe(undefined)
+  expect(infoMock).toHaveBeenCalledWith('Cache Miss. Failed to download cache.')
+  expect(extractTarMock).toHaveBeenCalledTimes(0)
+})
+
+test('restore with no chunks uses the single object as before', async () => {
+  const key = 'node-test'
+  const entry = s3CacheEntry(key)
+  entry.s3!.chunks = []
+  const {archivePath, downloadCacheMock, downloadChunksMock} =
+    restoreSetup(entry)
+
+  expect(await restoreCache(['node_modules'], key)).toBe(key)
+  expect(downloadCacheMock).toHaveBeenCalledWith('s3', archiveUrl, archivePath)
+  expect(downloadChunksMock).toHaveBeenCalledTimes(0)
+})
+
+test('restore of an entry with neither chunks nor a URL is a miss', async () => {
+  const key = 'node-test'
+  const {downloadCacheMock, downloadChunksMock} = restoreSetup({
+    provider: 's3',
+    cache_entry: {cache_user_given_key: key},
+    s3: {pre_signed_url: '', chunks: []}
+  })
+
+  expect(await restoreCache(['node_modules'], key)).toBe(undefined)
+  expect(downloadCacheMock).toHaveBeenCalledTimes(0)
+  expect(downloadChunksMock).toHaveBeenCalledTimes(0)
+})
+
+test('a lookup of a chunked entry downloads nothing', async () => {
+  const key = 'node-test'
+  const {downloadCacheMock, downloadChunksMock} = restoreSetup(
+    chunkedEntry(key)
+  )
+
+  expect(
+    await restoreCache(['node_modules'], key, undefined, {lookupOnly: true})
+  ).toBe(key)
+  expect(downloadCacheMock).toHaveBeenCalledTimes(0)
+  expect(downloadChunksMock).toHaveBeenCalledTimes(0)
+})
