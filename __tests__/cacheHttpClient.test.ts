@@ -258,6 +258,58 @@ test('commit sends chunked only when the reserve granted it', async () => {
   expect(bodyOf(post, 2).chunked).toBe(false)
 })
 
+test('saveCache hands the uploader whether the entry is chunked and the concurrency', async () => {
+  capturePosts(200)
+  jest.spyOn(cacheUtils, 'getArchiveFileSizeInBytes').mockReturnValue(10)
+  const upload = jest
+    .spyOn(uploadUtils, 'uploadFileToS3')
+    .mockResolvedValue([{ETag: '"e1"', PartNumber: 1}])
+  for (const chunked of [true, false]) {
+    await saveCache(
+      's3',
+      'key',
+      'version',
+      '/foo/bar',
+      'upload-id',
+      'upload-key',
+      1,
+      ['https://s3.test/1'],
+      chunked,
+      3
+    )
+    expect(upload).toHaveBeenLastCalledWith(
+      ['https://s3.test/1'],
+      '/foo/bar',
+      chunked,
+      3
+    )
+  }
+})
+
+test('a missing S3 parameter is named without logging the signed URLs', async () => {
+  const debug = jest.spyOn(core, 'debug').mockImplementation(() => {})
+  jest.spyOn(cacheUtils, 'getArchiveFileSizeInBytes').mockReturnValue(10)
+  const upload = jest.spyOn(uploadUtils, 'uploadFileToS3')
+  await expect(
+    saveCache(
+      's3',
+      'key',
+      'version',
+      '/foo/bar',
+      '',
+      'upload-key',
+      1,
+      ['https://r2.test/1?X-Amz-Signature=SECRETSIG'],
+      true
+    )
+  ).rejects.toThrow('One of the following required parameters is missing')
+  const logs = debug.mock.calls.flat().join('\n')
+  expect(logs).toContain('S3 params are not set: uploadId')
+  expect(logs).not.toContain('SECRET')
+  expect(logs).not.toContain('r2.test')
+  expect(upload).toHaveBeenCalledTimes(0)
+})
+
 test('downloadCacheChunks hands the chunks to the concurrent downloader', async () => {
   const chunksMock = jest
     .spyOn(downloadUtils, 'downloadCacheChunksConcurrent')
@@ -288,6 +340,7 @@ test('downloadCacheChunks refuses a chunk without a usable URL or size', async (
     {url: '', size: 5},
     {url: 'https://cdn.test/2'},
     {url: 'https://cdn.test/2', size: -1},
+    {url: 'https://cdn.test/2', size: 0},
     {url: 'https://cdn.test/2', size: 1.5},
     {url: 'https://cdn.test/2', size: '5' as unknown as number}
   ]) {

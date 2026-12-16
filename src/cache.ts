@@ -22,6 +22,8 @@ import {ChildProcessWithoutNullStreams} from 'child_process'
 // Chunks of a chunked entry reach the cache service's CDN as separate objects,
 // which it caches only up to 512 MB each.
 const maxChunkedModeChunkSize = 256 * 1024 * 1024
+// The cache service refuses a chunked entry of more chunks than this.
+const maxChunkedModeChunks = 10000
 
 export class ValidationError extends Error {
   constructor(message: string) {
@@ -426,10 +428,11 @@ export async function saveCache(
       1
     )
     // Pieces are the archive size over numberOfChunks, rounded up, so the
-    // floor above lets one reach twice maxChunkSize.
+    // floor above lets one reach twice maxChunkSize. A chunked entry has at
+    // most 10,000 chunks, so a bigger archive gets bigger pieces.
     if (cacheHttpClient.isChunkedMode()) {
       numberOfChunks = Math.max(
-        numberOfChunks,
+        Math.min(numberOfChunks, maxChunkedModeChunks),
         Math.ceil(archiveFileSize / maxChunkedModeChunkSize)
       )
     }
@@ -475,7 +478,8 @@ export async function saveCache(
           reserveCacheResponse?.result?.s3?.upload_key ?? '',
           numberOfChunks,
           reserveCacheResponse?.result?.s3?.pre_signed_urls ?? [],
-          reserveCacheResponse?.result?.s3?.chunked === true
+          reserveCacheResponse?.result?.s3?.chunked === true,
+          uploadOptions.uploadConcurrency
         )
         break
 
@@ -487,6 +491,7 @@ export async function saveCache(
           cacheVersion,
           archivePath,
           // S3 Params are undefined for GCS
+          undefined,
           undefined,
           undefined,
           undefined,
@@ -507,6 +512,7 @@ export async function saveCache(
           cacheVersion,
           archivePath,
           // S3 Params are undefined for GCS
+          undefined,
           undefined,
           undefined,
           undefined,

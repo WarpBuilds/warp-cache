@@ -1,3 +1,4 @@
+import * as core from '@actions/core'
 import * as crypto from 'crypto'
 import * as fs from 'fs'
 import * as http from 'http'
@@ -167,8 +168,14 @@ test('a range dropped mid-body resumes from the bytes it has', async () => {
     segmentTimeoutInMs: 10000
   })
   expect(whole()).toBe(true)
-  // The retry asked for the rest of the range, not the whole of it again.
-  expect(fake.starts.filter(s => s < 4 * MiB)).toEqual([0, MiB])
+  // The retry asked for the rest of the range, not the whole of it again. Bytes
+  // that came but were not yet read when the connection dropped are asked for
+  // again.
+  const starts = fake.starts.filter(s => s < 4 * MiB)
+  expect(starts.length).toBe(2)
+  expect(starts[0]).toBe(0)
+  expect(starts[1]).toBeGreaterThan(MiB / 2)
+  expect(starts[1]).toBeLessThanOrEqual(MiB)
 })
 
 test('a stalled range is cut and resumed, and its connection closed', async () => {
@@ -615,7 +622,11 @@ test('a chunk dropped mid-body resumes at its offset', async () => {
   expect(
     Buffer.compare(fs.readFileSync(archive), Buffer.concat(chunkBodies))
   ).toBe(0)
-  expect(startsOf(chunkFake, 2)).toEqual([0, 5 * MiB])
+  const starts = startsOf(chunkFake, 2)
+  expect(starts.length).toBe(2)
+  expect(starts[0]).toBe(0)
+  expect(starts[1]).toBeGreaterThan(4 * MiB)
+  expect(starts[1]).toBeLessThanOrEqual(5 * MiB)
 })
 
 test('a chunk whose size is not the listed one fails the download', async () => {
@@ -662,4 +673,138 @@ test('a chunked download is bounded by the whole-download budget', async () => {
     })
   ).rejects.toThrow('did not finish within 1 s')
   expect(Date.now() - began).toBeLessThan(2000)
+})
+
+afterEach(() => {
+  jest.restoreAllMocks()
+})
+
+// A signed URL's query, as the cache service hands them out.
+const signature = 'verify=1797340000-SECRETMAC&X-Amz-Signature=SECRETSIG'
+
+function logged(debug: jest.SpyInstance): string {
+  return debug.mock.calls.flat().join('\n')
+}
+
+test('a chunk request that times out before its headers logs no part of its URL', async () => {
+  const debug = jest.spyOn(core, 'debug').mockImplementation(() => {})
+  let first = true
+  chunkFake = await chunkServer(chunkBodies, (chunk, start, end, res) => {
+    if (chunk === 1 && first) {
+      first = false
+      return // no headers, ever
+    }
+    res.end(chunkBodies[chunk].subarray(start, end + 1))
+  })
+  const chunks = listed(chunkFake).map(c => ({
+    ...c,
+    url: c.url.replace('verify=t', signature)
+  }))
+  await downloadCacheChunksConcurrent(chunks, archive, {
+    timeoutInMs: 300,
+    segmentTimeoutInMs: 10000
+  })
+  expect(
+    Buffer.compare(fs.readFileSync(archive), Buffer.concat(chunkBodies))
+  ).toBe(0)
+  const logs = logged(debug)
+  expect(logs).toContain('Cache chunk 2 range at byte 0: request timeout')
+  expect(logs).not.toContain('SECRET')
+  expect(logs).not.toContain('verify=')
+})
+
+test('a size probe that times out before its headers reports no part of its URL', async () => {
+  const debug = jest.spyOn(core, 'debug').mockImplementation(() => {})
+  fake = await fakeServer(fast, () => {
+    // never answer
+  })
+  await expect(
+    downloadCacheHttpClientConcurrent(`${fake.url}?${signature}`, archive, {
+      timeoutInMs: 300,
+      segmentTimeoutInMs: 60000
+    })
+  ).rejects.toThrow(/^Cache size request failed: request timeout$/)
+  const logs = logged(debug)
+  expect(logs).toContain('Cache size request attempt 1: request timeout')
+  expect(logs).not.toContain('SECRET')
+  expect(logs).not.toContain('verify=')
+}, 20000)
+
+const bigBody = crypto.randomBytes(64 * MiB)
+
+// Serves bigBody as one chunk, writing it as fast as the connection takes it,
+// and counts the bytes the connection has taken.
+async function streamingServer(): Promise<() => number> {
+  let taken = 0
+  chunkFake = await chunkServer([bigBody], (chunk, start, end, res) => {
+    let at = start
+    const more = (): void => {
+      while (at <= end) {
+        const piece = bigBody.subarray(at, Math.min(at + 256 * 1024, end + 1))
+        at += piece.length
+        if (!res.write(piece, () => (taken += piece.length))) {
+          res.once('drain', more)
+          return
+        }
+      }
+      res.end()
+    }
+    more()
+  })
+  return () => taken
+}
+
+// Makes the first archive write wait for hold before it starts, as a slow
+// disk would; the writes after it go straight through.
+async function slowFirstWrite(hold: () => Promise<void>): Promise<void> {
+  const handle = await fs.promises.open(archive, 'w')
+  await handle.close()
+  const proto = Object.getPrototypeOf(handle)
+  const write = proto.write
+  let first = true
+  jest
+    .spyOn(proto, 'write')
+    .mockImplementation(async function (this: unknown, ...args: unknown[]) {
+      if (first) {
+        first = false
+        await hold()
+      }
+      return write.apply(this, args)
+    })
+}
+
+async function downloadBigBody(timeoutInMs: number): Promise<void> {
+  await downloadCacheChunksConcurrent(
+    [{url: chunkFake!.urls[0], size: bigBody.length, chunk: 1}],
+    archive,
+    {timeoutInMs, segmentTimeoutInMs: 30000}
+  )
+  expect(Buffer.compare(fs.readFileSync(archive), bigBody)).toBe(0)
+}
+
+test('a slow disk holds the body back on the connection, not in memory', async () => {
+  const taken = await streamingServer()
+  let takenWhileHeld = -1
+  await slowFirstWrite(async () => {
+    // Held until the whole body has come or a second has passed.
+    for (let t = 0; t < 1000 && taken() < bigBody.length; t += 20) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    takenWhileHeld = taken()
+  })
+  await downloadBigBody(5000)
+  // While the first write waited, the connection took what fits in its socket
+  // buffers and one read (about 1 MiB here), nowhere near the 64 MiB body.
+  expect(takenWhileHeld).toBeLessThan(bigBody.length / 2)
+})
+
+test('time spent waiting on the disk is not a stall', async () => {
+  await streamingServer()
+  await slowFirstWrite(async () => {
+    await new Promise(resolve => setTimeout(resolve, 1000))
+  })
+  await downloadBigBody(300)
+  // One request: the second spent on the disk was not taken for a stalled
+  // connection, so nothing was cut and resumed.
+  expect(startsOf(chunkFake!, 0)).toEqual([0])
 })

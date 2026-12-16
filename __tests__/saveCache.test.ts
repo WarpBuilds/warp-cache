@@ -279,7 +279,8 @@ test('save with server error should fail', async () => {
     '',
     expect.any(Number),
     [],
-    false
+    false,
+    16
   )
   expect(getCompressionMock).toHaveBeenCalledTimes(1)
 })
@@ -346,7 +347,8 @@ test('save with valid inputs uploads a cache', async () => {
     uploadKey,
     expect.any(Number),
     preSignedUrls,
-    false
+    false,
+    16
   )
   expect(getCompressionMock).toHaveBeenCalledTimes(1)
 })
@@ -384,7 +386,7 @@ async function reservedChunks(
   await saveCache(
     ['node_modules'],
     'key',
-    uploadChunkSize ? {uploadChunkSize} : undefined
+    uploadChunkSize === undefined ? undefined : {uploadChunkSize}
   )
   const calls = reserveCacheMock.mock.calls
   return calls[calls.length - 1][1]
@@ -447,7 +449,63 @@ test('save passes on whether the reserve granted a chunked entry', async () => {
       'upload-key',
       2,
       preSignedUrls,
-      granted === true
+      granted === true,
+      16
     )
   }
+})
+
+const GiB = 1024 * MiB
+
+test('chunked mode keeps a big archive within 10,000 chunks by growing them', async () => {
+  for (const size of [320 * GiB, 1000 * GiB]) {
+    const chunks = await reservedChunks(size, true)
+    expect(chunks).toBe(10000)
+    expect(Math.ceil(size / chunks)).toBeLessThanOrEqual(256 * MiB)
+  }
+  expect(await reservedChunks(300 * GiB, true)).toBe(9600)
+  // Outside chunked mode the count is as before.
+  expect(await reservedChunks(320 * GiB, false)).toBe(10240)
+})
+
+test('a chunk size of 0 keeps the default instead of reserving Infinity chunks', async () => {
+  expect(await reservedChunks(64 * MiB, true, 0)).toBe(2)
+  expect(await reservedChunks(64 * MiB, false, 0)).toBe(2)
+})
+
+test("save hands the caller's upload concurrency to the uploader", async () => {
+  const saveCacheMock = jest.spyOn(cacheHttpClient, 'saveCache')
+  jest.spyOn(cacheUtils, 'resolvePaths').mockResolvedValueOnce(['/x'])
+  jest
+    .spyOn(cacheUtils, 'getArchiveFileSizeInBytes')
+    .mockReturnValueOnce(64 * MiB)
+  jest
+    .spyOn(cacheUtils, 'getCompressionMethod')
+    .mockReturnValueOnce(Promise.resolve(CompressionMethod.Zstd))
+  jest.spyOn(cacheHttpClient, 'reserveCache').mockResolvedValueOnce({
+    statusCode: 200,
+    result: {
+      provider: 'r2',
+      s3: {
+        chunked: true,
+        upload_id: 'upload-id',
+        upload_key: 'upload-key',
+        pre_signed_urls: ['https://r2.test/1', 'https://r2.test/2']
+      }
+    },
+    headers: {}
+  })
+  await saveCache(['node_modules'], 'key', {uploadConcurrency: 3})
+  expect(saveCacheMock).toHaveBeenLastCalledWith(
+    's3',
+    'key',
+    expect.any(String),
+    path.join('/foo/bar', CacheFilename.Zstd),
+    'upload-id',
+    'upload-key',
+    2,
+    ['https://r2.test/1', 'https://r2.test/2'],
+    true,
+    3
+  )
 })

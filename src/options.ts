@@ -7,7 +7,7 @@ export interface UploadOptions {
   /**
    * Number of parallel cache upload
    *
-   * @default 4
+   * @default 16
    */
   uploadConcurrency?: number
   /**
@@ -92,17 +92,24 @@ export interface DownloadOptions {
  */
 export function getUploadOptions(copy?: UploadOptions): UploadOptions {
   const result: UploadOptions = {
-    uploadConcurrency: 4,
+    uploadConcurrency: 16,
     uploadChunkSize: 32 * 1024 * 1024,
     enableCrossArchArchive: false
   }
 
   if (copy) {
-    if (typeof copy.uploadConcurrency === 'number') {
+    // A size or count of 0, below or NaN keeps the default.
+    if (
+      typeof copy.uploadConcurrency === 'number' &&
+      copy.uploadConcurrency > 0
+    ) {
       result.uploadConcurrency = copy.uploadConcurrency
     }
 
-    if (typeof copy.uploadChunkSize === 'number') {
+    if (
+      typeof copy.uploadChunkSize === 'number' &&
+      copy.uploadChunkSize > 0
+    ) {
       result.uploadChunkSize = copy.uploadChunkSize
     }
 

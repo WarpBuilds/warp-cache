@@ -644,8 +644,11 @@ async function probeSize(
       }
       core.debug(`Cache size request attempt ${attempt} answered ${status}`)
     } catch (err) {
-      if (run.failure || err.fatal || attempt >= 3) throw run.failure ?? err
-      core.debug(`Cache size request attempt ${attempt}: ${err.message}`)
+      if (run.failure || err.fatal) throw run.failure ?? err
+      if (attempt >= 3) {
+        throw new Error(`Cache size request failed: ${reason(err)}`)
+      }
+      core.debug(`Cache size request attempt ${attempt}: ${reason(err)}`)
     }
     await run.sleep(5000)
   }
@@ -723,7 +726,10 @@ async function downloadRange(
         if (!retryable(status)) {
           throw fatal(`${rangeName(c)} request answered ${status}`)
         }
-        throw new Error(`${rangeName(c)} request answered ${status}`)
+        throw Object.assign(
+          new Error(`${rangeName(c)} request answered ${status}`),
+          {status}
+        )
       }
       const contentRange = res.message.headers['content-range'] ?? ''
       if (contentRange !== `bytes ${start}-${end}/${c.length}`) {
@@ -735,7 +741,7 @@ async function downloadRange(
       n = await readBody(c, res.message, start, end - start + 1)
     } catch (err) {
       if (err.fatal || c.run.failure) throw c.run.failure ?? err
-      core.debug(`${rangeName(c)} ${start}: ${err.message}`)
+      core.debug(`${rangeName(c)} at byte ${start}: ${reason(err)}`)
     }
     got += n
     if (n > 0) {
@@ -761,10 +767,31 @@ function fatal(message: string): Error {
   return Object.assign(new Error(message), {fatal: true})
 }
 
+// What went wrong with a request, by its status or error code and never by
+// its message: the http-client's request timeout puts the URL's path and
+// query, signature and all, in its message.
+function reason(err: {
+  status?: unknown
+  code?: unknown
+  message?: unknown
+}): string {
+  if (typeof err.status === 'number') return `answered ${err.status}`
+  if (typeof err.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(err.code)) {
+    return err.code
+  }
+  if (String(err.message).startsWith('Request timeout')) {
+    return 'request timeout'
+  }
+  return 'request failed'
+}
+
 /**
- * Writes the body into the archive at position as it arrives and returns how
- * many bytes it wrote. The body is closed when no bytes come for stallMs; what
- * came before that is kept. A body longer than expected fails the download.
+ * Writes the body into the archive at position and returns how many bytes it
+ * wrote. Each piece is written before the next is read, so a slow disk holds
+ * the body back on the connection rather than in memory, and only time spent
+ * waiting on the network counts towards stallMs: the body is closed when no
+ * bytes come for that long, and what came before is kept. A body longer than
+ * expected fails the download.
  */
 async function readBody(
   c: RangeContext,
@@ -774,52 +801,46 @@ async function readBody(
 ): Promise<number> {
   c.run.live.add(msg)
   if (c.run.failure) msg.destroy()
+  // The stall timer below replaces the socket's idle timeout, which would
+  // also count the time spent writing to the disk.
+  msg.socket?.setTimeout(0)
   let n = 0
-  let writes: Promise<unknown> = Promise.resolve()
-  let writeError: Error | undefined
   let timer: NodeJS.Timeout | undefined
   const arm = (): void => {
     clearTimeout(timer)
     timer = setTimeout(
-      () => msg.destroy(new Error('no bytes came in time')),
+      () =>
+        msg.destroy(
+          Object.assign(new Error('no bytes came in time'), {code: 'STALLED'})
+        ),
       c.stallMs
     )
   }
   try {
-    await new Promise<void>(resolve => {
+    arm()
+    for await (const chunk of msg as AsyncIterable<Buffer>) {
+      clearTimeout(timer)
+      if (n + chunk.length > expected) {
+        throw fatal(
+          `${rangeName(c)} at byte ${position} sent more than ${expected} bytes`
+        )
+      }
+      try {
+        await writeAll(c.fd, chunk, c.base + position + n)
+      } catch (err) {
+        throw fatal(`Writing the cache archive: ${err.message}`)
+      }
+      n += chunk.length
+      c.onBytes(chunk.length)
       arm()
-      msg.on('data', (chunk: Buffer) => {
-        if (n + chunk.length > expected) {
-          writeError ??= fatal(
-            `${rangeName(c)} at byte ${position} sent more than ${expected} bytes`
-          )
-          msg.destroy()
-          return
-        }
-        const at = position + n
-        n += chunk.length
-        writes = writes
-          .then(async () => {
-            if (!c.run.failure) await writeAll(c.fd, chunk, c.base + at)
-          })
-          .catch(err => {
-            writeError ??= fatal(`Writing the cache archive: ${err.message}`)
-            msg.destroy()
-          })
-        c.onBytes(chunk.length)
-        arm()
-      })
-      msg.on('close', () => resolve())
-      msg.on('error', err =>
-        core.debug(`${rangeName(c)} ${position}: ${err.message}`)
-      )
-    })
+    }
+  } catch (err) {
+    if (err.fatal) throw err
+    core.debug(`${rangeName(c)} at byte ${position + n}: ${reason(err)}`)
   } finally {
     clearTimeout(timer)
     c.run.live.delete(msg)
   }
-  await writes
-  if (writeError) throw writeError
   return n
 }
 

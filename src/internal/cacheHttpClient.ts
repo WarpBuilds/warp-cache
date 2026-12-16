@@ -347,7 +347,7 @@ export async function downloadCacheChunks(
       !url ||
       typeof size !== 'number' ||
       !Number.isSafeInteger(size) ||
-      size < 0
+      size <= 0
     ) {
       throw new Error(`Cache chunk ${i + 1} has no usable URL or size`)
     }
@@ -486,6 +486,7 @@ export async function saveCache(
   S3NumberOfChunks?: number,
   S3PreSignedURLs?: string[],
   S3Chunked?: boolean,
+  S3UploadConcurrency?: number,
   GCSAuthToken?: string,
   GCSBucketName?: string,
   GCSObjectName?: string,
@@ -512,9 +513,15 @@ export async function saveCache(
         !S3UploadId ||
         !S3UploadKey
       ) {
-        core.debug(
-          `S3 params are not set. Number of Chunks: ${S3NumberOfChunks}, PreSigned URLs: ${S3PreSignedURLs}, Upload ID: ${S3UploadId}, Upload Key: ${S3UploadKey}`
-        )
+        const missing = Object.entries({
+          numberOfChunks: S3NumberOfChunks,
+          preSignedURLs: S3PreSignedURLs,
+          uploadId: S3UploadId,
+          uploadKey: S3UploadKey
+        })
+          .filter(([, value]) => !value)
+          .map(([name]) => name)
+        core.debug(`S3 params are not set: ${missing.join(', ')}`)
         throw new Error(
           'Unable to upload cache to S3. One of the following required parameters is missing: numberOfChunks, preSignedURLs, uploadId, uploadKey.'
         )
@@ -528,7 +535,12 @@ export async function saveCache(
       }
 
       core.debug('Uploading cache')
-      const completedParts = await uploadFileToS3(S3PreSignedURLs, archivePath)
+      const completedParts = await uploadFileToS3(
+        S3PreSignedURLs,
+        archivePath,
+        S3Chunked,
+        S3UploadConcurrency
+      )
 
       // Sort parts in ascending order by partNumber
       completedParts.sort((a, b) => a.PartNumber - b.PartNumber)
