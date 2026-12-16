@@ -11,7 +11,7 @@ const downloadConcurrency = 8
 const timeoutInMs = 30000
 const segmentTimeoutInMs = 600000
 const lookupOnly = false
-const uploadConcurrency = 4
+const uploadConcurrency = 16
 const uploadChunkSize = 32 * 1024 * 1024
 const enableCrossArchArchive = false
 
@@ -85,4 +85,12 @@ test('getDownloadOptions overrides download timeout minutes', async () => {
   expect(actualOptions.timeoutInMs).toEqual(expectedOptions.timeoutInMs)
   expect(actualOptions.segmentTimeoutInMs).toEqual(600000)
   expect(actualOptions.lookupOnly).toEqual(expectedOptions.lookupOnly)
+})
+
+test('getUploadOptions keeps the defaults for a zero, negative or NaN size or count', async () => {
+  for (const bad of [0, -1, NaN]) {
+    expect(
+      getUploadOptions({uploadConcurrency: bad, uploadChunkSize: bad})
+    ).toEqual({uploadConcurrency, uploadChunkSize, enableCrossArchArchive})
+  }
 })

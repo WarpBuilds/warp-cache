@@ -415,19 +415,7 @@ export async function downloadCacheHttpClientConcurrent(
   archivePath: fs.PathLike,
   options: DownloadOptions
 ): Promise<void> {
-  const stallMs = options.timeoutInMs ?? 30000
-  const budgetMs =
-    options.segmentTimeoutInMs && options.segmentTimeoutInMs > 0
-      ? options.segmentTimeoutInMs
-      : 600000
-  const archiveDescriptor = await fs.promises.open(archivePath, 'w')
-  const httpClient = new HttpClient('Warpbuilds/cache', undefined, {
-    socketTimeout: stallMs,
-    keepAlive: true
-  })
-  const run = new Run(httpClient, budgetMs)
-  let progress: DownloadProgress | undefined
-  try {
+  await downloadObjects(archivePath, options, async run => {
     // Use Range request to get total file size (works with PresignGetObject URLs)
     const {contentRange, etag} = await probeSize(run, archiveLocation)
     if (!contentRange) {
@@ -450,37 +438,101 @@ export async function downloadCacheHttpClientConcurrent(
     if (Number.isNaN(length)) {
       throw new Error(`Could not interpret Content-Length: ${length}`)
     }
+    return [{url: archiveLocation, size: length, etag}]
+  })
+}
+
+export interface ArchiveObject {
+  url: string
+  size: number
+  // The object's version from the size probe: every range must be of it.
+  etag?: string
+  // The chunk's number when the archive comes in chunks: range messages name
+  // it.
+  chunk?: number
+}
+
+/**
+ * Downloads a cache stored as separate chunk objects into one archive, each
+ * chunk after the ones before it and each with one request, so a CDN miss
+ * fills a chunk with one fetch from storage. The chunks share one set of
+ * connections and one deadline. The sizes come from the cache service, so
+ * there is no size probe, and chunks are written once, so no If-Match.
+ */
+export async function downloadCacheChunksConcurrent(
+  chunks: ArchiveObject[],
+  archivePath: fs.PathLike,
+  options: DownloadOptions
+): Promise<void> {
+  await downloadObjects(archivePath, options, async () => chunks)
+}
+
+const blockSize = 4 * 1024 * 1024
+
+/**
+ * Downloads the objects plan returns, one after another in the archive. plan
+ * runs inside the download, so its requests count against the deadline.
+ */
+async function downloadObjects(
+  archivePath: fs.PathLike,
+  options: DownloadOptions,
+  plan: (run: Run) => Promise<ArchiveObject[]>
+): Promise<void> {
+  const stallMs = options.timeoutInMs ?? 30000
+  const budgetMs =
+    options.segmentTimeoutInMs && options.segmentTimeoutInMs > 0
+      ? options.segmentTimeoutInMs
+      : 600000
+  const archiveDescriptor = await fs.promises.open(archivePath, 'w')
+  const httpClient = new HttpClient('Warpbuilds/cache', undefined, {
+    socketTimeout: stallMs,
+    keepAlive: true
+  })
+  const run = new Run(httpClient, budgetMs)
+  let progress: DownloadProgress | undefined
+  try {
+    const objects = await plan(run)
+    const length = objects.reduce((sum, o) => sum + o.size, 0)
     await archiveDescriptor.truncate(length)
 
-    const blockSize = 4 * 1024 * 1024
-    let next = 0
     let bytesDownloaded = 0
     progress = new DownloadProgress(length)
     progress.startDisplayTimer()
     const progressFn = progress.onProgress()
 
-    const range: RangeContext = {
-      run,
-      archiveLocation,
-      etag,
-      fd: archiveDescriptor,
-      length,
-      stallMs,
-      onBytes: n => {
-        bytesDownloaded += n
-        progressFn({loadedBytes: bytesDownloaded})
+    let base = 0
+    const contexts = objects.map((o): RangeContext => {
+      const c: RangeContext = {
+        run,
+        archiveLocation: o.url,
+        etag: o.etag,
+        chunk: o.chunk,
+        fd: archiveDescriptor,
+        base,
+        length: o.size,
+        stallMs,
+        onBytes: n => {
+          bytesDownloaded += n
+          progressFn({loadedBytes: bytesDownloaded})
+        }
       }
-    }
+      base += o.size
+      return c
+    })
+    const ranges = blocks(contexts)
     const worker = async (): Promise<void> => {
-      while (!run.failure && next < length) {
-        const offset = next
-        next += blockSize
-        await downloadRange(range, offset, Math.min(blockSize, length - offset))
+      while (!run.failure) {
+        const r = ranges.next()
+        if (r.done) return
+        await downloadRange(...r.value)
       }
     }
     const workers = Math.min(
       options.downloadConcurrency ?? 10,
-      Math.ceil(length / blockSize)
+      objects.reduce(
+        (n, o) => n + (o.chunk === undefined ? Math.ceil(o.size / blockSize) : 1),
+        0
+      )
     )
     await Promise.all(
       Array.from({length: workers}, async () =>
@@ -592,8 +644,11 @@ async function probeSize(
       }
       core.debug(`Cache size request attempt ${attempt} answered ${status}`)
     } catch (err) {
-      if (run.failure || err.fatal || attempt >= 3) throw run.failure ?? err
-      core.debug(`Cache size request attempt ${attempt}: ${err.message}`)
+      if (run.failure || err.fatal) throw run.failure ?? err
+      if (attempt >= 3) {
+        throw new Error(`Cache size request failed: ${reason(err)}`)
+      }
+      core.debug(`Cache size request attempt ${attempt}: ${reason(err)}`)
     }
     await run.sleep(5000)
   }
@@ -604,10 +659,33 @@ interface RangeContext {
   archiveLocation: string
   // The archive's version from the size probe: every range must be of it.
   etag?: string
+  // The object's chunk number, when the archive comes in chunks.
+  chunk?: number
   fd: fs.promises.FileHandle
+  // Where the object's first byte goes in the archive.
+  base: number
   length: number
   stallMs: number
   onBytes: (n: number) => void
+}
+
+// How messages name a range: with its chunk's number when the archive comes in
+// chunks, since range offsets then start again in every chunk.
+function rangeName(c: RangeContext): string {
+  return c.chunk === undefined ? 'Cache range' : `Cache chunk ${c.chunk} range`
+}
+
+// Every range of every object, in archive order: 4 MiB ranges of a single
+// object, one range per chunk.
+function* blocks(
+  contexts: RangeContext[]
+): Generator<[RangeContext, number, number]> {
+  for (const c of contexts) {
+    const step = c.chunk === undefined ? blockSize : c.length
+    for (let offset = 0; offset < c.length; offset += step) {
+      yield [c, offset, Math.min(step, c.length - offset)]
+    }
+  }
 }
 
 // How long a range may go with no bytes at all, across its retries, before it
@@ -646,21 +724,24 @@ async function downloadRange(
           throw fatal('The cache archive changed while it was downloading')
         }
         if (!retryable(status)) {
-          throw fatal(`Cache range request answered ${status}`)
+          throw fatal(`${rangeName(c)} request answered ${status}`)
         }
-        throw new Error(`Cache range request answered ${status}`)
+        throw Object.assign(
+          new Error(`${rangeName(c)} request answered ${status}`),
+          {status}
+        )
       }
       const contentRange = res.message.headers['content-range'] ?? ''
       if (contentRange !== `bytes ${start}-${end}/${c.length}`) {
         res.message.destroy()
         throw fatal(
-          `Cache range request for bytes ${start}-${end} answered "${contentRange}"`
+          `${rangeName(c)} request for bytes ${start}-${end} answered "${contentRange}"`
         )
       }
       n = await readBody(c, res.message, start, end - start + 1)
     } catch (err) {
       if (err.fatal || c.run.failure) throw c.run.failure ?? err
-      core.debug(`Cache range ${start}: ${err.message}`)
+      core.debug(`${rangeName(c)} at byte ${start}: ${reason(err)}`)
     }
     got += n
     if (n > 0) {
@@ -669,7 +750,7 @@ async function downloadRange(
     }
     if (Date.now() - quietSince >= maxQuietMs) {
       throw new Error(
-        `Cache range at byte ${start} brought no data for ${Math.round(maxQuietMs / 1000)} s`
+        `${rangeName(c)} at byte ${start} brought no data for ${Math.round(maxQuietMs / 1000)} s`
       )
     }
     await c.run.sleep(Math.min(1000 * 2 ** Math.min(tries - 1, 3), 10000))
@@ -686,10 +767,31 @@ function fatal(message: string): Error {
   return Object.assign(new Error(message), {fatal: true})
 }
 
+// What went wrong with a request, by its status or error code and never by
+// its message: the http-client's request timeout puts the URL's path and
+// query, signature and all, in its message.
+function reason(err: {
+  status?: unknown
+  code?: unknown
+  message?: unknown
+}): string {
+  if (typeof err.status === 'number') return `answered ${err.status}`
+  if (typeof err.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(err.code)) {
+    return err.code
+  }
+  if (String(err.message).startsWith('Request timeout')) {
+    return 'request timeout'
+  }
+  return 'request failed'
+}
+
 /**
- * Writes the body into the archive at position as it arrives and returns how
- * many bytes it wrote. The body is closed when no bytes come for stallMs; what
- * came before that is kept. A body longer than expected fails the download.
+ * Writes the body into the archive at position and returns how many bytes it
+ * wrote. Each piece is written before the next is read, so a slow disk holds
+ * the body back on the connection rather than in memory, and only time spent
+ * waiting on the network counts towards stallMs: the body is closed when no
+ * bytes come for that long, and what came before is kept. A body longer than
+ * expected fails the download.
  */
 async function readBody(
   c: RangeContext,
@@ -699,52 +801,46 @@ async function readBody(
 ): Promise<number> {
   c.run.live.add(msg)
   if (c.run.failure) msg.destroy()
+  // The stall timer below replaces the socket's idle timeout, which would
+  // also count the time spent writing to the disk.
+  msg.socket?.setTimeout(0)
   let n = 0
-  let writes: Promise<unknown> = Promise.resolve()
-  let writeError: Error | undefined
   let timer: NodeJS.Timeout | undefined
   const arm = (): void => {
     clearTimeout(timer)
     timer = setTimeout(
-      () => msg.destroy(new Error('no bytes came in time')),
+      () =>
+        msg.destroy(
+          Object.assign(new Error('no bytes came in time'), {code: 'STALLED'})
+        ),
       c.stallMs
     )
   }
   try {
-    await new Promise<void>(resolve => {
+    arm()
+    for await (const chunk of msg as AsyncIterable<Buffer>) {
+      clearTimeout(timer)
+      if (n + chunk.length > expected) {
+        throw fatal(
+          `${rangeName(c)} at byte ${position} sent more than ${expected} bytes`
+        )
+      }
+      try {
+        await writeAll(c.fd, chunk, c.base + position + n)
+      } catch (err) {
+        throw fatal(`Writing the cache archive: ${err.message}`)
+      }
+      n += chunk.length
+      c.onBytes(chunk.length)
       arm()
-      msg.on('data', (chunk: Buffer) => {
-        if (n + chunk.length > expected) {
-          writeError ??= fatal(
-            `Cache range at byte ${position} sent more than ${expected} bytes`
-          )
-          msg.destroy()
-          return
-        }
-        const at = position + n
-        n += chunk.length
-        writes = writes
-          .then(async () => {
-            if (!c.run.failure) await writeAll(c.fd, chunk, at)
-          })
-          .catch(err => {
-            writeError ??= fatal(`Writing the cache archive: ${err.message}`)
-            msg.destroy()
-          })
-        c.onBytes(chunk.length)
-        arm()
-      })
-      msg.on('close', () => resolve())
-      msg.on('error', err =>
-        core.debug(`Cache range ${position}: ${err.message}`)
-      )
-    })
+    }
+  } catch (err) {
+    if (err.fatal) throw err
+    core.debug(`${rangeName(c)} at byte ${position + n}: ${reason(err)}`)
   } finally {
     clearTimeout(timer)
     c.run.live.delete(msg)
   }
-  await writes
-  if (writeError) throw writeError
   return n
 }
 

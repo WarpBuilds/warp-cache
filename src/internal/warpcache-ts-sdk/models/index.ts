@@ -26,6 +26,7 @@ export * from './commons-list-cache-response.js';
 export * from './commons-operation.js';
 export * from './commons-reserve-cache-request.js';
 export * from './commons-reserve-cache-response.js';
+export * from './commons-s3-cache-chunk.js';
 export * from './commons-s3-commit-cache-response.js';
 export * from './commons-s3-delete-cache-response.js';
 export * from './commons-s3-get-cache-response.js';

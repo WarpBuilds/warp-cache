@@ -32,6 +32,7 @@ export { $commons_ListCacheResponse } from './schemas/$commons_ListCacheResponse
 export { $commons_Operation } from './schemas/$commons_Operation.js';
 export { $commons_ReserveCacheRequest } from './schemas/$commons_ReserveCacheRequest.js';
 export { $commons_ReserveCacheResponse } from './schemas/$commons_ReserveCacheResponse.js';
+export { $commons_S3CacheChunk } from './schemas/$commons_S3CacheChunk.js';
 export { $commons_S3CommitCacheResponse } from './schemas/$commons_S3CommitCacheResponse.js';
 export { $commons_S3DeleteCacheResponse } from './schemas/$commons_S3DeleteCacheResponse.js';
 export { $commons_S3GetCacheResponse } from './schemas/$commons_S3GetCacheResponse.js';

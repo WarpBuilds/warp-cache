@@ -47,4 +47,5 @@ Default value of this timeout is 10 minutes and can be customized by specifying 
 
 Caches stored on S3 or R2 don't use `SEGMENT_DOWNLOAD_TIMEOUT_MINS`. Their whole download is limited by `WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS`, 10 minutes by default. Within it, a segment is cut only when its bytes stop coming for 30 seconds, and a cut or dropped segment resumes from the bytes it already has, so a slow but steady segment is left to finish. A value of 0 or less keeps the 10 minute default.
 
+By default, caches are saved as separate chunks where the cache service supports it, and chunked caches are restored chunk by chunk within the same time limit; `WARPBUILD_CACHE_CHUNKED=false` turns this off. Chunked mode has its own cache version, so switching it on or off, including upgrading to the release that turns it on, makes the next restore of each key a cache miss.
 

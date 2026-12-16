@@ -1,11 +1,40 @@
+import * as core from '@actions/core'
+import {HttpClient} from '@actions/http-client'
 import {
   downloadCache,
-  getCacheVersion
+  downloadCacheChunks,
+  getCacheEntry,
+  getCacheVersion,
+  isChunkedMode,
+  reserveCache,
+  saveCache
 } from '../src/internal/cacheHttpClient.js'
+import * as cacheUtils from '../src/internal/cacheUtils.js'
 import {CompressionMethod} from '../src/internal/constants.js'
 import * as downloadUtils from '../src/internal/downloadUtils.js'
+import * as uploadUtils from '../src/internal/uploadUtils.js'
+import {CommonsGetCacheResponse} from '../src/internal/warpcache-ts-sdk/index.js'
 
 jest.mock('../src/internal/downloadUtils')
+jest.mock('../src/internal/uploadUtils')
+
+const envVars = [
+  'SEGMENT_DOWNLOAD_TIMEOUT_MINS',
+  'WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS',
+  'WARPBUILD_CACHE_CHUNKED'
+]
+const savedEnv = envVars.map(v => process.env[v])
+beforeEach(() => {
+  for (const v of envVars) delete process.env[v]
+  // The pinned versions below are the ones outside chunked mode.
+  process.env['WARPBUILD_CACHE_CHUNKED'] = 'false'
+})
+afterAll(() => {
+  envVars.forEach((v, i) => {
+    if (savedEnv[i] === undefined) delete process.env[v]
+    else process.env[v] = savedEnv[i]
+  })
+})
 
 test('getCacheVersion with one path returns version', async () => {
   const paths = ['node_modules']
@@ -80,19 +109,246 @@ test('getCacheVersion drops the architecture when cross-arch is on', async () =>
   )
 })
 
-const timeoutVars = [
-  'SEGMENT_DOWNLOAD_TIMEOUT_MINS',
-  'WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS'
-]
-const savedTimeouts = timeoutVars.map(v => process.env[v])
-beforeEach(() => {
-  for (const v of timeoutVars) delete process.env[v]
-})
-afterAll(() => {
-  timeoutVars.forEach((v, i) => {
-    if (savedTimeouts[i] === undefined) delete process.env[v]
-    else process.env[v] = savedTimeouts[i]
+describe('getCacheEntry', () => {
+  afterEach(() => {
+    jest.restoreAllMocks()
   })
+
+  const url = 'https://storage.test/cache'
+  const token = 'private-token'
+  test.each<CommonsGetCacheResponse>([
+    {provider: 's3', s3: {pre_signed_url: `${url}?X-Amz-Signature=${token}`}},
+    {
+      provider: 'r2',
+      s3: {
+        pre_signed_url: `${url}?token=${token}`,
+        chunks: [{url: `${url}/00001?verify=${token}`, size: 5}]
+      }
+    },
+    {
+      provider: 'gcs',
+      gcs: {
+        pre_signed_url: `${url}?X-Goog-Signature=${token}`,
+        short_lived_token: {access_token: token}
+      }
+    },
+    {
+      provider: 'azure_blob',
+      azure_blob: {pre_signed_url: `${url}?sig=${token}`}
+    }
+  ])('logs the matched key without $provider credentials', async response => {
+    const debug = jest.spyOn(core, 'debug').mockImplementation(() => {})
+    jest.spyOn(HttpClient.prototype, 'postJson').mockResolvedValueOnce({
+      statusCode: 200,
+      headers: {},
+      result: {...response, cache_entry: {cache_user_given_key: 'node-old'}}
+    })
+
+    await getCacheEntry('node-new', ['node-'], ['node_modules'])
+
+    const logs = debug.mock.calls.flat().join('\n')
+    expect(logs).toContain('Cache Result:')
+    expect(logs).toContain('node-old')
+    expect(logs).not.toContain(url)
+    expect(logs).not.toContain(token)
+  })
+})
+
+test('chunked mode is on unless WARPBUILD_CACHE_CHUNKED is false', () => {
+  delete process.env['WARPBUILD_CACHE_CHUNKED']
+  expect(isChunkedMode()).toBe(true)
+  for (const on of ['', 'true', '1', 'no']) {
+    process.env['WARPBUILD_CACHE_CHUNKED'] = on
+    expect(isChunkedMode()).toBe(true)
+  }
+  for (const off of ['false', 'FALSE', ' False ']) {
+    process.env['WARPBUILD_CACHE_CHUNKED'] = off
+    expect(isChunkedMode()).toBe(false)
+  }
+})
+
+test('getCacheVersion adds the chunked marker in chunked mode', () => {
+  delete process.env['WARPBUILD_CACHE_CHUNKED']
+  // sha256 of "node_modules|chunked-v1|1.0", computed outside the code.
+  expect(getCacheVersion(['node_modules'], undefined, true, true)).toEqual(
+    '389efeadfd58042453e5ded30b6699941d9668485e4a94fac0da62a68da76deb'
+  )
+  const chunked = getCacheVersion(
+    ['node_modules'],
+    CompressionMethod.Zstd,
+    false,
+    false
+  )
+  process.env['WARPBUILD_CACHE_CHUNKED'] = 'false'
+  expect(
+    getCacheVersion(['node_modules'], CompressionMethod.Zstd, false, false)
+  ).not.toEqual(chunked)
+})
+
+function capturePosts(statusCode: number): jest.SpyInstance {
+  return jest
+    .spyOn(HttpClient.prototype, 'postJson')
+    .mockResolvedValue({statusCode, result: {}, headers: {}})
+}
+
+function bodyOf(post: jest.SpyInstance, call = 0): Record<string, unknown> {
+  return post.mock.calls[call][1] as Record<string, unknown>
+}
+
+test('the lookup sends chunked only in chunked mode', async () => {
+  const post = capturePosts(204)
+  delete process.env['WARPBUILD_CACHE_CHUNKED']
+  await getCacheEntry('key', [], ['node_modules'])
+  process.env['WARPBUILD_CACHE_CHUNKED'] = 'false'
+  await getCacheEntry('key', [], ['node_modules'])
+
+  expect(post.mock.calls[0][0]).toMatch(/\/v1\/cache\/get$/)
+  expect(bodyOf(post, 0).chunked).toBe(true)
+  expect(bodyOf(post, 1).chunked).toBe(false)
+  expect(bodyOf(post, 0).cache_version).not.toEqual(
+    bodyOf(post, 1).cache_version
+  )
+})
+
+test('reserve asks for a chunked entry only in chunked mode', async () => {
+  const post = capturePosts(200)
+  delete process.env['WARPBUILD_CACHE_CHUNKED']
+  await reserveCache('key', 3, 'version')
+  process.env['WARPBUILD_CACHE_CHUNKED'] = 'false'
+  await reserveCache('key', 3, 'version')
+
+  expect(post.mock.calls[0][0]).toMatch(/\/v1\/cache\/reserve$/)
+  expect(bodyOf(post, 0)).toMatchObject({chunked: true, number_of_chunks: 3})
+  expect(bodyOf(post, 1).chunked).toBe(false)
+})
+
+test('commit sends chunked only when the reserve granted it', async () => {
+  const post = capturePosts(200)
+  jest.spyOn(cacheUtils, 'getArchiveFileSizeInBytes').mockReturnValue(10)
+  jest
+    .spyOn(uploadUtils, 'uploadFileToS3')
+    .mockResolvedValue([{ETag: '"e1"', PartNumber: 1}])
+  // Chunked mode stays on: what decides the commit is the reserve's answer.
+  delete process.env['WARPBUILD_CACHE_CHUNKED']
+  const save = async (chunked?: boolean): Promise<string> =>
+    saveCache(
+      's3',
+      'key',
+      'version',
+      '/foo/bar',
+      'upload-id',
+      'upload-key',
+      1,
+      ['https://s3.test/1'],
+      chunked
+    )
+  await save(true)
+  await save(false)
+  await save(undefined)
+
+  expect(post).toHaveBeenCalledTimes(3)
+  expect(post.mock.calls[0][0]).toMatch(/\/v1\/cache\/commit$/)
+  expect(bodyOf(post, 0)).toMatchObject({
+    chunked: true,
+    upload_id: 'upload-id',
+    upload_key: 'upload-key',
+    parts: [{ETag: '"e1"', PartNumber: 1}]
+  })
+  expect(bodyOf(post, 1).chunked).toBe(false)
+  expect(bodyOf(post, 2).chunked).toBe(false)
+})
+
+test('saveCache hands the uploader whether the entry is chunked and the concurrency', async () => {
+  capturePosts(200)
+  jest.spyOn(cacheUtils, 'getArchiveFileSizeInBytes').mockReturnValue(10)
+  const upload = jest
+    .spyOn(uploadUtils, 'uploadFileToS3')
+    .mockResolvedValue([{ETag: '"e1"', PartNumber: 1}])
+  for (const chunked of [true, false]) {
+    await saveCache(
+      's3',
+      'key',
+      'version',
+      '/foo/bar',
+      'upload-id',
+      'upload-key',
+      1,
+      ['https://s3.test/1'],
+      chunked,
+      3
+    )
+    expect(upload).toHaveBeenLastCalledWith(
+      ['https://s3.test/1'],
+      '/foo/bar',
+      chunked,
+      3
+    )
+  }
+})
+
+test('a missing S3 parameter is named without logging the signed URLs', async () => {
+  const debug = jest.spyOn(core, 'debug').mockImplementation(() => {})
+  jest.spyOn(cacheUtils, 'getArchiveFileSizeInBytes').mockReturnValue(10)
+  const upload = jest.spyOn(uploadUtils, 'uploadFileToS3')
+  await expect(
+    saveCache(
+      's3',
+      'key',
+      'version',
+      '/foo/bar',
+      '',
+      'upload-key',
+      1,
+      ['https://r2.test/1?X-Amz-Signature=SECRETSIG'],
+      true
+    )
+  ).rejects.toThrow('One of the following required parameters is missing')
+  const logs = debug.mock.calls.flat().join('\n')
+  expect(logs).toContain('S3 params are not set: uploadId')
+  expect(logs).not.toContain('SECRET')
+  expect(logs).not.toContain('r2.test')
+  expect(upload).toHaveBeenCalledTimes(0)
+})
+
+test('downloadCacheChunks hands the chunks to the concurrent downloader', async () => {
+  const chunksMock = jest
+    .spyOn(downloadUtils, 'downloadCacheChunksConcurrent')
+    .mockResolvedValue()
+  process.env['WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS'] = '3'
+  const chunks = [
+    {url: 'https://cdn.test/1', size: 5},
+    {url: 'https://cdn.test/2', size: 2}
+  ]
+  await downloadCacheChunks(chunks, '/foo/bar')
+  expect(chunksMock).toHaveBeenCalledWith(
+    [
+      {url: 'https://cdn.test/1', size: 5, chunk: 1},
+      {url: 'https://cdn.test/2', size: 2, chunk: 2}
+    ],
+    '/foo/bar',
+    {timeoutInMs: 30000, segmentTimeoutInMs: 180000}
+  )
+})
+
+test('downloadCacheChunks refuses a chunk without a usable URL or size', async () => {
+  const chunksMock = jest.spyOn(
+    downloadUtils,
+    'downloadCacheChunksConcurrent'
+  )
+  for (const bad of [
+    {size: 5},
+    {url: '', size: 5},
+    {url: 'https://cdn.test/2'},
+    {url: 'https://cdn.test/2', size: -1},
+    {url: 'https://cdn.test/2', size: 0},
+    {url: 'https://cdn.test/2', size: 1.5},
+    {url: 'https://cdn.test/2', size: '5' as unknown as number}
+  ]) {
+    await expect(
+      downloadCacheChunks([{url: 'https://cdn.test/1', size: 5}, bad], '/x')
+    ).rejects.toThrow('Cache chunk 2 has no usable URL or size')
+  }
+  expect(chunksMock).toHaveBeenCalledTimes(0)
 })
 
 test('downloadCache uses the concurrent http-client for s3', async () => {

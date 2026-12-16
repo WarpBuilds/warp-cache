@@ -4,6 +4,9 @@
 /* eslint-disable */
 export const $commons_S3ReserveCacheResponse = {
     properties: {
+        chunked: {
+            type: 'boolean',
+        },
         pre_signed_urls: {
             type: 'array',
             contains: {

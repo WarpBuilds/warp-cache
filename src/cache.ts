@@ -19,6 +19,12 @@ import {HttpClientError} from '@actions/http-client'
 import {getDownloadCommandPipeForWget} from './internal/downloadUtils.js'
 import {ChildProcessWithoutNullStreams} from 'child_process'
 
+// Chunks of a chunked entry reach the cache service's CDN as separate objects,
+// which it caches only up to 512 MB each.
+const maxChunkedModeChunkSize = 256 * 1024 * 1024
+// The cache service refuses a chunked entry of more chunks than this.
+const maxChunkedModeChunks = 10000
+
 export class ValidationError extends Error {
   constructor(message: string) {
     super(message)
@@ -141,7 +147,9 @@ export async function restoreCache(
     switch (cacheEntry.provider) {
       case 's3':
       case 'r2': {
-        if (!cacheEntry.s3?.pre_signed_url) {
+        const chunks = cacheEntry.s3?.chunks ?? []
+        const archiveUrl = cacheEntry.s3?.pre_signed_url
+        if (chunks.length === 0 && !archiveUrl) {
           return undefined
         }
 
@@ -151,11 +159,11 @@ export async function restoreCache(
         }
 
         try {
-          await cacheHttpClient.downloadCache(
-            's3',
-            cacheEntry.s3?.pre_signed_url,
-            archivePath
-          )
+          if (chunks.length > 0) {
+            await cacheHttpClient.downloadCacheChunks(chunks, archivePath)
+          } else if (archiveUrl) {
+            await cacheHttpClient.downloadCache('s3', archiveUrl, archivePath)
+          }
         } catch (error) {
           core.debug(`Failed to download cache: ${error}`)
           core.info('Cache Miss. Failed to download cache.')
@@ -415,10 +423,19 @@ export async function saveCache(
     // Calculate number of chunks required. This is only required if backend is S3 as Google Cloud SDK will do it for us
     const uploadOptions = getUploadOptions(options)
     const maxChunkSize = uploadOptions?.uploadChunkSize ?? 32 * 1024 * 1024 // Default 32MB
-    const numberOfChunks = Math.max(
+    let numberOfChunks = Math.max(
       Math.floor(archiveFileSize / maxChunkSize),
       1
     )
+    // Pieces are the archive size over numberOfChunks, rounded up, so the
+    // floor above lets one reach twice maxChunkSize. A chunked entry has at
+    // most 10,000 chunks, so a bigger archive gets bigger pieces.
+    if (cacheHttpClient.isChunkedMode()) {
+      numberOfChunks = Math.max(
+        Math.min(numberOfChunks, maxChunkedModeChunks),
+        Math.ceil(archiveFileSize / maxChunkedModeChunkSize)
+      )
+    }
     const reserveCacheResponse = await cacheHttpClient.reserveCache(
       key,
       numberOfChunks,
@@ -460,7 +477,9 @@ export async function saveCache(
           reserveCacheResponse?.result?.s3?.upload_id ?? '',
           reserveCacheResponse?.result?.s3?.upload_key ?? '',
           numberOfChunks,
-          reserveCacheResponse?.result?.s3?.pre_signed_urls ?? []
+          reserveCacheResponse?.result?.s3?.pre_signed_urls ?? [],
+          reserveCacheResponse?.result?.s3?.chunked === true,
+          uploadOptions.uploadConcurrency
         )
         break
 
@@ -472,6 +491,8 @@ export async function saveCache(
           cacheVersion,
           archivePath,
           // S3 Params are undefined for GCS
+          undefined,
+          undefined,
           undefined,
           undefined,
           undefined,
@@ -491,6 +512,8 @@ export async function saveCache(
           cacheVersion,
           archivePath,
           // S3 Params are undefined for GCS
+          undefined,
+          undefined,
           undefined,
           undefined,
           undefined,

@@ -22,6 +22,7 @@ import {
   InternalS3CompletedPart
 } from './contracts.js'
 import {
+  downloadCacheChunksConcurrent,
   downloadCacheGCP,
   downloadCacheHttpClientConcurrent,
   downloadCacheMultiConnection,
@@ -36,7 +37,8 @@ import {
   CommonsDeleteCacheResponse,
   CommonsGetCacheResponse,
   CommonsReserveCacheRequest,
-  CommonsReserveCacheResponse
+  CommonsReserveCacheResponse,
+  CommonsS3CacheChunk
 } from './warpcache-ts-sdk/index.js'
 import {multiPartUploadToGCS, uploadFileToS3} from './uploadUtils.js'
 import {CommonsGetCacheRequest} from './warpcache-ts-sdk/models/commons-get-cache-request.js'
@@ -45,6 +47,19 @@ import {OAuth2Client} from 'google-auth-library'
 import {BlockBlobClient} from '@azure/storage-blob'
 
 const versionSalt = '1.0'
+
+// Keeps entries saved in chunked mode apart from every other client's.
+const chunkedVersionMarker = 'chunked-v1'
+
+// Chunked mode is on unless WARPBUILD_CACHE_CHUNKED is false. In it, the cache
+// version carries chunkedVersionMarker, saves ask for a chunked entry, and
+// restores read chunked entries.
+export function isChunkedMode(): boolean {
+  return (
+    (process.env['WARPBUILD_CACHE_CHUNKED'] ?? '').trim().toLowerCase() !==
+    'false'
+  )
+}
 
 // The limit on a whole S3/R2 download, in WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS.
 // SEGMENT_DOWNLOAD_TIMEOUT_MINS was never read for S3/R2, so values set for it
@@ -145,6 +160,10 @@ export function getCacheVersion(
     components.push(process.arch)
   }
 
+  if (isChunkedMode()) {
+    components.push(chunkedVersionMarker)
+  }
+
   // Add salt to cache version to support breaking changes in cache entry
   components.push(versionSalt)
 
@@ -210,7 +229,8 @@ export async function getCacheEntry(
     vcs_ref: getVCSRef(),
     annotations: getAnnotations(),
     restore_branches: Array.from(restoreBranches),
-    restore_repos: Array.from(restoreRepos)
+    restore_repos: Array.from(restoreRepos),
+    chunked: isChunkedMode()
   }
 
   const response = await retryTypedResponse('getCacheEntry', async () =>
@@ -232,8 +252,17 @@ export async function getCacheEntry(
   }
 
   const cacheResult = response.result
+  const entry = cacheResult?.cache_entry
   core.debug(`Cache Result:`)
-  core.debug(JSON.stringify(cacheResult))
+  core.debug(
+    JSON.stringify({
+      provider: cacheResult?.provider,
+      cache_user_given_key: entry?.cache_user_given_key,
+      cache_version: entry?.cache_version,
+      cache_key: entry?.cache_key,
+      id: entry?.id
+    })
+  )
 
   return cacheResult
 }
@@ -309,6 +338,27 @@ export async function downloadCache(
   }
 }
 
+export async function downloadCacheChunks(
+  chunks: CommonsS3CacheChunk[],
+  archivePath: string
+): Promise<void> {
+  const parts = chunks.map(({url, size}, i) => {
+    if (
+      !url ||
+      typeof size !== 'number' ||
+      !Number.isSafeInteger(size) ||
+      size <= 0
+    ) {
+      throw new Error(`Cache chunk ${i + 1} has no usable URL or size`)
+    }
+    return {url, size, chunk: i + 1}
+  })
+  await downloadCacheChunksConcurrent(parts, archivePath, {
+    timeoutInMs: 30000,
+    segmentTimeoutInMs: getDownloadTimeoutMs()
+  })
+}
+
 export async function downloadCacheSingleThread(
   provider: string,
   archiveLocation: string,
@@ -380,7 +430,8 @@ export async function reserveCache(
     content_type: 'application/zstd',
     vcs_repository: getVCSRepository(),
     vcs_ref: getVCSRef(),
-    annotations: getAnnotations()
+    annotations: getAnnotations(),
+    chunked: isChunkedMode()
   }
   const response = await retryTypedResponse('reserveCache', async () =>
     httpClient.postJson<CommonsReserveCacheResponse>(
@@ -396,7 +447,8 @@ async function commitCache(
   cacheVersion: string,
   uploadKey?: string,
   uploadID?: string,
-  parts?: InternalS3CompletedPart[]
+  parts?: InternalS3CompletedPart[],
+  chunked = false
 ): Promise<TypedResponse<CommonsCommitCacheResponse>> {
   const httpClient = createHttpClient()
 
@@ -413,7 +465,8 @@ async function commitCache(
     vcs_type: 'github',
     vcs_repository: getVCSRepository(),
     vcs_ref: getVCSRef(),
-    annotations: getAnnotations()
+    annotations: getAnnotations(),
+    chunked
   }
   return await retryTypedResponse('commitCache', async () =>
     httpClient.postJson<CommonsCommitCacheResponse>(
@@ -432,6 +485,8 @@ export async function saveCache(
   S3UploadKey?: string,
   S3NumberOfChunks?: number,
   S3PreSignedURLs?: string[],
+  S3Chunked?: boolean,
+  S3UploadConcurrency?: number,
   GCSAuthToken?: string,
   GCSBucketName?: string,
   GCSObjectName?: string,
@@ -458,9 +513,15 @@ export async function saveCache(
         !S3UploadId ||
         !S3UploadKey
       ) {
-        core.debug(
-          `S3 params are not set. Number of Chunks: ${S3NumberOfChunks}, PreSigned URLs: ${S3PreSignedURLs}, Upload ID: ${S3UploadId}, Upload Key: ${S3UploadKey}`
-        )
+        const missing = Object.entries({
+          numberOfChunks: S3NumberOfChunks,
+          preSignedURLs: S3PreSignedURLs,
+          uploadId: S3UploadId,
+          uploadKey: S3UploadKey
+        })
+          .filter(([, value]) => !value)
+          .map(([name]) => name)
+        core.debug(`S3 params are not set: ${missing.join(', ')}`)
         throw new Error(
           'Unable to upload cache to S3. One of the following required parameters is missing: numberOfChunks, preSignedURLs, uploadId, uploadKey.'
         )
@@ -474,7 +535,12 @@ export async function saveCache(
       }
 
       core.debug('Uploading cache')
-      const completedParts = await uploadFileToS3(S3PreSignedURLs, archivePath)
+      const completedParts = await uploadFileToS3(
+        S3PreSignedURLs,
+        archivePath,
+        S3Chunked,
+        S3UploadConcurrency
+      )
 
       // Sort parts in ascending order by partNumber
       completedParts.sort((a, b) => a.PartNumber - b.PartNumber)
@@ -485,7 +551,8 @@ export async function saveCache(
         cacheVersion,
         S3UploadKey,
         S3UploadId,
-        completedParts
+        completedParts,
+        S3Chunked
       )
 
       cacheKeyResponse =
