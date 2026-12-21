@@ -202,11 +202,84 @@ test('the lookup sends chunked only in chunked mode', async () => {
   process.env['WARPBUILD_CACHE_CHUNKED'] = 'false'
   await getCacheEntry('key', [], ['node_modules'])
 
+  // Chunked mode looks twice on a miss, outside it once.
+  expect(post).toHaveBeenCalledTimes(3)
   expect(post.mock.calls[0][0]).toMatch(/\/v1\/cache\/get$/)
   expect(bodyOf(post, 0).chunked).toBe(true)
-  expect(bodyOf(post, 1).chunked).toBe(false)
+  expect(bodyOf(post, 2).chunked).toBe(false)
   expect(bodyOf(post, 0).cache_version).not.toEqual(
-    bodyOf(post, 1).cache_version
+    bodyOf(post, 2).cache_version
+  )
+  // The fallback asks for the version that chunked mode off sends.
+  expect(bodyOf(post, 1).cache_version).toEqual(
+    bodyOf(post, 2).cache_version
+  )
+})
+
+test('a miss in chunked mode is looked up again under the older version', async () => {
+  delete process.env['WARPBUILD_CACHE_CHUNKED']
+  const entry: CommonsGetCacheResponse = {
+    provider: 's3',
+    cache_entry: {cache_user_given_key: 'key'},
+    s3: {pre_signed_url: 'https://storage.test/cache'}
+  }
+  const post = jest
+    .spyOn(HttpClient.prototype, 'postJson')
+    .mockResolvedValueOnce({statusCode: 204, result: null, headers: {}})
+    .mockResolvedValueOnce({statusCode: 200, result: entry, headers: {}})
+
+  const found = await getCacheEntry('key', ['k'], ['node_modules'])
+
+  expect(post).toHaveBeenCalledTimes(2)
+  const {cache_version: first, ...firstRest} = bodyOf(post, 0)
+  const {cache_version: second, ...secondRest} = bodyOf(post, 1)
+  expect(first).toEqual(
+    getCacheVersion(['node_modules'], undefined, false, false, true)
+  )
+  expect(second).toEqual(
+    getCacheVersion(['node_modules'], undefined, false, false, false)
+  )
+  expect(secondRest).toEqual(firstRest)
+  expect(found).toEqual({...entry, olderVersion: true})
+})
+
+test('a hit in chunked mode is not looked up again', async () => {
+  delete process.env['WARPBUILD_CACHE_CHUNKED']
+  const entry: CommonsGetCacheResponse = {
+    provider: 's3',
+    cache_entry: {cache_user_given_key: 'key'},
+    s3: {pre_signed_url: 'https://storage.test/cache'}
+  }
+  const post = jest
+    .spyOn(HttpClient.prototype, 'postJson')
+    .mockResolvedValue({statusCode: 200, result: entry, headers: {}})
+
+  const found = await getCacheEntry('key', [], ['node_modules'])
+
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(found).toEqual(entry)
+  expect(found?.olderVersion).toBeUndefined()
+})
+
+test('two misses in chunked mode return null, and both lookups keep the options', async () => {
+  delete process.env['WARPBUILD_CACHE_CHUNKED']
+  const post = jest
+    .spyOn(HttpClient.prototype, 'postJson')
+    .mockResolvedValue({statusCode: 404, result: null, headers: {}})
+
+  const found = await getCacheEntry('key', [], ['node_modules'], {
+    compressionMethod: CompressionMethod.Zstd,
+    enableCrossOsArchive: true,
+    enableCrossArchArchive: true
+  })
+
+  expect(found).toBeNull()
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(bodyOf(post, 0).cache_version).toEqual(
+    getCacheVersion(['node_modules'], CompressionMethod.Zstd, true, true, true)
+  )
+  expect(bodyOf(post, 1).cache_version).toEqual(
+    getCacheVersion(['node_modules'], CompressionMethod.Zstd, true, true, false)
   )
 })
 

@@ -134,7 +134,8 @@ export function getCacheVersion(
   paths: string[],
   compressionMethod?: CompressionMethod,
   enableCrossOsArchive = false,
-  enableCrossArchArchive = false
+  enableCrossArchArchive = false,
+  chunked = isChunkedMode()
 ): string {
   // be careful not to mutate the path while creating a hash
   const components = paths.slice()
@@ -160,7 +161,7 @@ export function getCacheVersion(
     components.push(process.arch)
   }
 
-  if (isChunkedMode()) {
+  if (chunked) {
     components.push(chunkedVersionMarker)
   }
 
@@ -170,19 +171,26 @@ export function getCacheVersion(
   return crypto.createHash('sha256').update(components.join('|')).digest('hex')
 }
 
+// A cache/get answer. olderVersion is set when the entry was found under the
+// version without chunkedVersionMarker, where releases before chunked mode saved.
+export type CacheLookup = CommonsGetCacheResponse & {olderVersion?: boolean}
+
 export async function getCacheEntry(
   key: string,
   restoreKeys: string[],
   paths: string[],
   options?: InternalCacheOptions
-): Promise<CommonsGetCacheResponse | null> {
+): Promise<CacheLookup | null> {
   const httpClient = createHttpClient()
-  const version = getCacheVersion(
-    paths,
-    options?.compressionMethod,
-    options?.enableCrossOsArchive,
-    options?.enableCrossArchArchive
-  )
+  const chunked = isChunkedMode()
+  const versionFor = (withMarker: boolean): string =>
+    getCacheVersion(
+      paths,
+      options?.compressionMethod,
+      options?.enableCrossOsArchive,
+      options?.enableCrossArchArchive,
+      withMarker
+    )
 
   const restoreBranches: Set<string> = new Set()
   const restoreRepos: Set<string> = new Set()
@@ -224,15 +232,34 @@ export async function getCacheEntry(
   const getCacheRequest: CommonsGetCacheRequest = {
     cache_key: key,
     restore_keys: restoreKeys,
-    cache_version: version,
+    cache_version: versionFor(chunked),
     vcs_repository: getVCSRepository(),
     vcs_ref: getVCSRef(),
     annotations: getAnnotations(),
     restore_branches: Array.from(restoreBranches),
     restore_repos: Array.from(restoreRepos),
-    chunked: isChunkedMode()
+    chunked
   }
 
+  const found = await lookupCacheEntry(httpClient, getCacheRequest)
+  if (found || !chunked) {
+    return found
+  }
+
+  // Restoring the entry an earlier release saved keeps the first run after an
+  // update warm.
+  const older = await lookupCacheEntry(httpClient, {
+    ...getCacheRequest,
+    cache_version: versionFor(false)
+  })
+  return older && {...older, olderVersion: true}
+}
+
+async function lookupCacheEntry(
+  httpClient: HttpClient,
+  getCacheRequest: CommonsGetCacheRequest
+): Promise<CommonsGetCacheResponse | null> {
+  const {cache_key: key, cache_version: version} = getCacheRequest
   const response = await retryTypedResponse('getCacheEntry', async () =>
     httpClient.postJson<CommonsGetCacheResponse>(
       getCacheApiUrl('cache/get'),

@@ -73,6 +73,21 @@ export function isFeatureAvailable(): boolean {
   return !!process.env['WARPBUILD_RUNNER_VERIFICATION_TOKEN']
 }
 
+let restoredOlderVersion = false
+
+/**
+ * Whether the last restoreCache restored a cache found under the version a
+ * release before chunked mode saved with. saveCache saves under the current
+ * version, so a caller that skips saving after an exact key match should save
+ * in this case, or the key never gets an entry in the current version. A
+ * lookup-only call, a miss or a failed restore leaves it false.
+ *
+ * @returns boolean true when the last restored cache came from the older version
+ */
+export function restoredFromOlderVersion(): boolean {
+  return restoredOlderVersion
+}
+
 /**
  * Restores cache from keys
  *
@@ -91,6 +106,7 @@ export async function restoreCache(
   options?: DownloadOptions,
   enableCrossOsArchive = false
 ): Promise<string | undefined> {
+  restoredOlderVersion = false
   const enableCrossArchArchive =
     getDownloadOptions(options).enableCrossArchArchive ?? false
   checkPaths(paths)
@@ -319,6 +335,7 @@ export async function restoreCache(
       }
     }
 
+    restoredOlderVersion = cacheEntry.olderVersion === true
     return cacheKey
   } catch (error) {
     const typedError = error as Error
@@ -564,16 +581,22 @@ export async function deleteCache(
 
   const compressionMethod = await utils.getCompressionMethod()
 
-  const cacheVersion = cacheHttpClient.getCacheVersion(
-    paths,
-    compressionMethod,
-    enableCrossOsArchive,
-    enableCrossArchArchive
-  )
+  // In chunked mode a restore also finds the key under the older version, so
+  // the entry there goes too, or the next run restores and saves it again.
+  const markers = cacheHttpClient.isChunkedMode() ? [true, false] : [false]
+  for (const chunked of markers) {
+    const cacheVersion = cacheHttpClient.getCacheVersion(
+      paths,
+      compressionMethod,
+      enableCrossOsArchive,
+      enableCrossArchArchive,
+      chunked
+    )
 
-  try {
-    await cacheHttpClient.deleteCache(key, cacheVersion)
-  } catch (error) {
-    core.warning(`Failed to delete cache: ${error}`)
+    try {
+      await cacheHttpClient.deleteCache(key, cacheVersion)
+    } catch (error) {
+      core.warning(`Failed to delete cache: ${error}`)
+    }
   }
 }
