@@ -18,6 +18,9 @@ export const $commons_ReserveCacheRequest = {
             type: 'string',
             isRequired: true,
         },
+        chunked: {
+            type: 'boolean',
+        },
         content_type: {
             type: 'string',
             description: `ContentType contains the content type of the cache.

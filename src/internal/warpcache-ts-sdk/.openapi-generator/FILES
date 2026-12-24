@@ -37,6 +37,7 @@ models/commons-list-cache-response.ts
 models/commons-operation.ts
 models/commons-reserve-cache-request.ts
 models/commons-reserve-cache-response.ts
+models/commons-s3-cache-chunk.ts
 models/commons-s3-commit-cache-response.ts
 models/commons-s3-delete-cache-response.ts
 models/commons-s3-get-cache-response.ts

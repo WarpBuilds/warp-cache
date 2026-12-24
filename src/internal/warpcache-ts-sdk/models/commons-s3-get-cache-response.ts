@@ -13,6 +13,9 @@
  */
 
 
+// May contain unused imports in some cases
+// @ts-ignore
+import { CommonsS3CacheChunk } from './commons-s3-cache-chunk.js';
 
 /**
  * 
@@ -38,6 +41,12 @@ export interface CommonsS3GetCacheResponse {
      * @memberof CommonsS3GetCacheResponse
      */
     'cache_version'?: string;
+    /**
+     * 
+     * @type {Array<CommonsS3CacheChunk>}
+     * @memberof CommonsS3GetCacheResponse
+     */
+    'chunks'?: Array<CommonsS3CacheChunk>;
     /**
      * 
      * @type {string}

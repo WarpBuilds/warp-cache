@@ -40,6 +40,12 @@ export interface CommonsGetCacheRequest {
     'cache_version': string;
     /**
      * 
+     * @type {boolean}
+     * @memberof CommonsGetCacheRequest
+     */
+    'chunked'?: boolean;
+    /**
+     * 
      * @type {string}
      * @memberof CommonsGetCacheRequest
      */

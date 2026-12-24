@@ -1,6 +1,6 @@
 import * as core from '@actions/core'
 import * as path from 'path'
-import {restoreCache} from '../src/cache.js'
+import {restoreCache, restoredFromOlderVersion} from '../src/cache.js'
 import * as cacheHttpClient from '../src/internal/cacheHttpClient.js'
 import * as cacheUtils from '../src/internal/cacheUtils.js'
 import {CacheFilename, CompressionMethod} from '../src/internal/constants.js'
@@ -286,4 +286,167 @@ test('restore with dry run', async () => {
     enableCrossArchArchive: false
   })
   expect(downloadCacheMock).toHaveBeenCalledTimes(0)
+})
+
+const chunks = [
+  {url: 'https://cdn.test/1', size: 3},
+  {url: 'https://cdn.test/2', size: 1}
+]
+
+function chunkedEntry(userGivenKey: string): CommonsGetCacheResponse {
+  return {
+    provider: 'r2',
+    cache_entry: {cache_user_given_key: userGivenKey},
+    s3: {pre_signed_url: '', chunks}
+  }
+}
+
+function restoreSetup(entry: cacheHttpClient.CacheLookup): {
+  archivePath: string
+  downloadCacheMock: jest.SpyInstance
+  downloadChunksMock: jest.SpyInstance
+  extractTarMock: jest.SpyInstance
+} {
+  jest.spyOn(cacheHttpClient, 'getCacheEntry').mockResolvedValueOnce(entry)
+  jest.spyOn(cacheUtils, 'createTempDirectory').mockResolvedValue('/foo/bar')
+  jest
+    .spyOn(cacheUtils, 'getCompressionMethod')
+    .mockResolvedValue(CompressionMethod.Zstd)
+  jest.spyOn(cacheUtils, 'getArchiveFileSizeInBytes').mockReturnValue(4)
+  return {
+    archivePath: path.join('/foo/bar', CacheFilename.Zstd),
+    downloadCacheMock: jest.spyOn(cacheHttpClient, 'downloadCache'),
+    downloadChunksMock: jest.spyOn(cacheHttpClient, 'downloadCacheChunks'),
+    extractTarMock: jest.spyOn(tar, 'extractTar')
+  }
+}
+
+test('restore of a chunked entry downloads its chunks', async () => {
+  const key = 'node-test'
+  const {archivePath, downloadCacheMock, downloadChunksMock, extractTarMock} =
+    restoreSetup(chunkedEntry(key))
+
+  expect(await restoreCache(['node_modules'], key)).toBe(key)
+  expect(downloadChunksMock).toHaveBeenCalledWith(chunks, archivePath)
+  expect(downloadCacheMock).toHaveBeenCalledTimes(0)
+  expect(extractTarMock).toHaveBeenCalledWith(
+    archivePath,
+    CompressionMethod.Zstd
+  )
+})
+
+test('a chunked download that fails is a cache miss', async () => {
+  const key = 'node-test'
+  const infoMock = jest.spyOn(core, 'info')
+  const {downloadChunksMock, extractTarMock} = restoreSetup(chunkedEntry(key))
+  downloadChunksMock.mockRejectedValueOnce(
+    new Error('Cache range request answered 403')
+  )
+
+  expect(await restoreCache(['node_modules'], key)).toBe(undefined)
+  expect(infoMock).toHaveBeenCalledWith('Cache Miss. Failed to download cache.')
+  expect(extractTarMock).toHaveBeenCalledTimes(0)
+})
+
+test('restore with no chunks uses the single object as before', async () => {
+  const key = 'node-test'
+  const entry = s3CacheEntry(key)
+  entry.s3!.chunks = []
+  const {archivePath, downloadCacheMock, downloadChunksMock} =
+    restoreSetup(entry)
+
+  expect(await restoreCache(['node_modules'], key)).toBe(key)
+  expect(downloadCacheMock).toHaveBeenCalledWith('s3', archiveUrl, archivePath)
+  expect(downloadChunksMock).toHaveBeenCalledTimes(0)
+})
+
+test('restore of an entry with neither chunks nor a URL is a miss', async () => {
+  const key = 'node-test'
+  const {downloadCacheMock, downloadChunksMock} = restoreSetup({
+    provider: 's3',
+    cache_entry: {cache_user_given_key: key},
+    s3: {pre_signed_url: '', chunks: []}
+  })
+
+  expect(await restoreCache(['node_modules'], key)).toBe(undefined)
+  expect(downloadCacheMock).toHaveBeenCalledTimes(0)
+  expect(downloadChunksMock).toHaveBeenCalledTimes(0)
+})
+
+test('a lookup of a chunked entry downloads nothing', async () => {
+  const key = 'node-test'
+  const {downloadCacheMock, downloadChunksMock} = restoreSetup(
+    chunkedEntry(key)
+  )
+
+  expect(
+    await restoreCache(['node_modules'], key, undefined, {lookupOnly: true})
+  ).toBe(key)
+  expect(downloadCacheMock).toHaveBeenCalledTimes(0)
+  expect(downloadChunksMock).toHaveBeenCalledTimes(0)
+})
+
+test('restore reports a cache found under the older version', async () => {
+  const paths = ['node_modules']
+  const key = 'node-test'
+  jest
+    .spyOn(cacheUtils, 'getCompressionMethod')
+    .mockResolvedValue(CompressionMethod.Zstd)
+  jest.spyOn(cacheUtils, 'createTempDirectory').mockResolvedValue('/foo/bar')
+  jest.spyOn(cacheUtils, 'getArchiveFileSizeInBytes').mockReturnValue(142)
+  const getCacheMock = jest.spyOn(cacheHttpClient, 'getCacheEntry')
+
+  getCacheMock.mockResolvedValueOnce({
+    ...s3CacheEntry(key),
+    olderVersion: true
+  })
+  expect(await restoreCache(paths, key)).toBe(key)
+  expect(restoredFromOlderVersion()).toBe(true)
+
+  getCacheMock.mockResolvedValueOnce(s3CacheEntry(key))
+  expect(await restoreCache(paths, key)).toBe(key)
+  expect(restoredFromOlderVersion()).toBe(false)
+
+  getCacheMock.mockResolvedValueOnce({
+    ...s3CacheEntry(key),
+    olderVersion: true
+  })
+  await restoreCache(paths, key)
+  getCacheMock.mockResolvedValueOnce(null)
+  expect(await restoreCache(paths, key)).toBeUndefined()
+  expect(restoredFromOlderVersion()).toBe(false)
+})
+
+test('a lookup of a cache under the older version does not report it restored', async () => {
+  const key = 'node-test'
+  restoreSetup({...s3CacheEntry(key), olderVersion: true})
+
+  expect(
+    await restoreCache(['node_modules'], key, undefined, {lookupOnly: true})
+  ).toBe(key)
+  expect(restoredFromOlderVersion()).toBe(false)
+})
+
+test('a failed restore of a cache under the older version does not report it restored', async () => {
+  const key = 'node-test'
+  const {downloadCacheMock} = restoreSetup({
+    ...s3CacheEntry(key),
+    olderVersion: true
+  })
+  downloadCacheMock.mockRejectedValueOnce(
+    new Error('Cache download answered 403')
+  )
+
+  expect(await restoreCache(['node_modules'], key)).toBeUndefined()
+  expect(restoredFromOlderVersion()).toBe(false)
+})
+
+test('a restore that fails validation clears the last report', async () => {
+  const key = 'node-test'
+  restoreSetup({...s3CacheEntry(key), olderVersion: true})
+  expect(await restoreCache(['node_modules'], key)).toBe(key)
+  expect(restoredFromOlderVersion()).toBe(true)
+
+  await expect(restoreCache([], key)).rejects.toThrow('Path Validation Error')
+  expect(restoredFromOlderVersion()).toBe(false)
 })

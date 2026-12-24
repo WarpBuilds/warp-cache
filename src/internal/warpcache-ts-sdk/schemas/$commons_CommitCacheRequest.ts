@@ -18,6 +18,9 @@ export const $commons_CommitCacheRequest = {
             type: 'string',
             isRequired: true,
         },
+        chunked: {
+            type: 'boolean',
+        },
         parts: {
             type: 'array',
             contains: {

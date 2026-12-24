@@ -43,6 +43,12 @@ export interface CommonsCommitCacheRequest {
     'cache_version': string;
     /**
      * 
+     * @type {boolean}
+     * @memberof CommonsCommitCacheRequest
+     */
+    'chunked'?: boolean;
+    /**
+     * 
      * @type {Array<TypesCompletedPart>}
      * @memberof CommonsCommitCacheRequest
      */

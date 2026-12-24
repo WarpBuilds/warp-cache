@@ -39,6 +39,12 @@ export interface CommonsReserveCacheRequest {
      */
     'cache_version': string;
     /**
+     * 
+     * @type {boolean}
+     * @memberof CommonsReserveCacheRequest
+     */
+    'chunked'?: boolean;
+    /**
      * ContentType contains the content type of the cache.  * This is not supported for GCS cache. When passed this will be ignored. *
      * @type {string}
      * @memberof CommonsReserveCacheRequest

@@ -16,6 +16,12 @@ export const $commons_S3GetCacheResponse = {
         cache_version: {
             type: 'string',
         },
+        chunks: {
+            type: 'array',
+            contains: {
+                type: 'commons_S3CacheChunk',
+            },
+        },
         pre_signed_url: {
             type: 'string',
         },
