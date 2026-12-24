@@ -389,13 +389,18 @@ test('downloadCacheChunks hands the chunks to the concurrent downloader', async 
     .mockResolvedValue()
   process.env['WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS'] = '3'
   const chunks = [
-    {url: 'https://cdn.test/1', size: 5},
+    {url: 'https://cdn.test/1', direct_url: 'https://r2.test/1', size: 5},
     {url: 'https://cdn.test/2', size: 2}
   ]
   await downloadCacheChunks(chunks, '/foo/bar')
   expect(chunksMock).toHaveBeenCalledWith(
     [
-      {url: 'https://cdn.test/1', size: 5, chunk: 1},
+      {
+        url: 'https://cdn.test/1',
+        directUrl: 'https://r2.test/1',
+        size: 5,
+        chunk: 1
+      },
       {url: 'https://cdn.test/2', size: 2, chunk: 2}
     ],
     '/foo/bar',

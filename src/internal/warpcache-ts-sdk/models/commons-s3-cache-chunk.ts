@@ -21,6 +21,12 @@
  */
 export interface CommonsS3CacheChunk {
     /**
+     * DirectURL reads the same chunk straight from the bucket, for a client to switch to when URL is slow. Absent when URL already does.
+     * @type {string}
+     * @memberof CommonsS3CacheChunk
+     */
+    'direct_url'?: string;
+    /**
      * 
      * @type {number}
      * @memberof CommonsS3CacheChunk
