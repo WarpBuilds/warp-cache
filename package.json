@@ -1,6 +1,6 @@
 {
   "name": "@warpbuilds/cache",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Cache client library for WarpBuild's cache service",
   "keywords": [
     "github",
