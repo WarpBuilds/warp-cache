@@ -444,6 +444,8 @@ export async function downloadCacheHttpClientConcurrent(
 
 export interface ArchiveObject {
   url: string
+  // Reads the same chunk straight from storage: see downloadChunk.
+  directUrl?: string
   size: number
   // The object's version from the size probe: every range must be of it.
   etag?: string
@@ -455,7 +457,8 @@ export interface ArchiveObject {
 /**
  * Downloads a cache stored as separate chunk objects into one archive, each
  * chunk after the ones before it and each with one request, so a CDN miss
- * fills a chunk with one fetch from storage. The chunks share one set of
+ * fills a chunk with one fetch from storage. A chunk that crawls at the end is
+ * also asked for from storage directly. The chunks share one set of
  * connections and one deadline. The sizes come from the cache service, so
  * there is no size probe, and chunks are written once, so no If-Match.
  */
@@ -505,6 +508,7 @@ async function downloadObjects(
       const c: RangeContext = {
         run,
         archiveLocation: o.url,
+        directUrl: o.directUrl,
         etag: o.etag,
         chunk: o.chunk,
         fd: archiveDescriptor,
@@ -520,20 +524,21 @@ async function downloadObjects(
       return c
     })
     const ranges = blocks(contexts)
+    let waiting = objects.reduce(
+      (n, o) => n + (o.chunk === undefined ? Math.ceil(o.size / blockSize) : 1),
+      0
+    )
+    const workers = Math.min(options.downloadConcurrency ?? 10, waiting)
     const worker = async (): Promise<void> => {
       while (!run.failure) {
         const r = ranges.next()
         if (r.done) return
-        await downloadRange(...r.value)
+        waiting--
+        const [c, offset, count] = r.value
+        if (c.directUrl) await downloadChunk(c, c.directUrl, () => waiting === 0)
+        else await downloadRange(c, offset, count)
       }
     }
-    const workers = Math.min(
-      options.downloadConcurrency ?? 10,
-      objects.reduce(
-        (n, o) => n + (o.chunk === undefined ? Math.ceil(o.size / blockSize) : 1),
-        0
-      )
-    )
     await Promise.all(
       Array.from({length: workers}, async () =>
         worker().catch(err => run.fail(err))
@@ -543,6 +548,11 @@ async function downloadObjects(
     if (bytesDownloaded !== length) {
       throw new Error(
         `Cache download ended with ${bytesDownloaded} of ${length} bytes`
+      )
+    }
+    if (run.crawled > 0) {
+      core.info(
+        `Cache download asked storage directly for the rest of ${run.crawled} slow chunk(s)`
       )
     }
     if (run.resumed > 0) {
@@ -566,6 +576,7 @@ async function downloadObjects(
 class Run {
   failure: Error | undefined
   resumed = 0
+  crawled = 0
   readonly live = new Set<IncomingMessage>()
   private readonly ended = new AbortController()
   private readonly timer: NodeJS.Timeout
@@ -599,9 +610,10 @@ class Run {
 
   close(): void {
     clearTimeout(this.timer)
+    this.ended.abort()
   }
 
-  // Waits ms, or less if the download fails first.
+  // Waits ms, or less if the download ends first.
   async sleep(ms: number): Promise<void> {
     await delay(ms, undefined, {signal: this.ended.signal}).catch(
       () => undefined
@@ -657,8 +669,11 @@ async function probeSize(
 interface RangeContext {
   run: Run
   archiveLocation: string
+  directUrl?: string
   // The archive's version from the size probe: every range must be of it.
   etag?: string
+  // Ends this range early, without failing the download.
+  signal?: AbortSignal
   // The object's chunk number, when the archive comes in chunks.
   chunk?: number
   fd: fs.promises.FileHandle
@@ -688,13 +703,89 @@ function* blocks(
   }
 }
 
+// A chunk crawls when it brings less than crawlBytes in crawlSeconds: 3 MiB/s.
+const crawlSeconds = 3
+const crawlBytes = crawlSeconds * 3 * 1024 * 1024
+
+/**
+ * Downloads a chunk from the CDN and, if it crawls once no chunk is waiting for
+ * a connection, asks storage for the rest of it as well. The CDN's request goes
+ * on, since storage may be the slow part: whichever finishes first ends the
+ * other. Both write the same bytes at the same offsets. A second request to the
+ * CDN can crawl along with the first, so that is not tried. If one of them fails, the chunk is
+ * left to the other.
+ */
+async function downloadChunk(
+  c: RangeContext,
+  directUrl: string,
+  noneWaiting: () => boolean
+): Promise<void> {
+  const done = new AbortController()
+  // How much of the chunk, from its start, has been written. Storage's request
+  // starts here, so whichever of the two is ahead moves it.
+  let reached = 0
+  const get = async (url: string, from: number): Promise<void> => {
+    let at = from
+    await downloadRange(
+      {
+        ...c,
+        archiveLocation: url,
+        signal: done.signal,
+        onBytes: n => {
+          at += n
+          if (at <= reached) return
+          c.onBytes(at - reached)
+          reached = at
+        }
+      },
+      from,
+      c.length - from
+    )
+  }
+  const crawls = async (): Promise<boolean> => {
+    const seen = [reached]
+    while (!done.signal.aborted) {
+      await delay(1000, undefined, {signal: done.signal}).catch(() => undefined)
+      seen.push(reached)
+      if (seen.length <= crawlSeconds) continue
+      const slow = reached - seen[seen.length - 1 - crawlSeconds] < crawlBytes
+      if (slow && noneWaiting() && reached < c.length) break
+    }
+    return !done.signal.aborted
+  }
+  let storage: Promise<void> | undefined
+  const fromCdn = get(c.archiveLocation, 0).catch(async err => {
+    if (!storage || c.run.failure) throw err
+    core.debug(`${rangeName(c)} from the CDN: ${reason(err)}`)
+    await storage
+  })
+  const fromStorage = async (): Promise<void> => {
+    if (await crawls()) {
+      c.run.crawled++
+      storage = get(directUrl, reached)
+      try {
+        return await storage
+      } catch (err) {
+        core.debug(`${rangeName(c)} from storage: ${reason(err)}`)
+      }
+    }
+    await fromCdn
+  }
+  try {
+    await Promise.race([fromCdn, fromStorage()])
+  } finally {
+    done.abort()
+  }
+}
+
 // How long a range may go with no bytes at all, across its retries, before it
 // fails the download.
 const maxQuietMs = 120000
 
 /**
  * Downloads bytes offset..offset+count-1 into the archive, resuming after a
- * stall, a dropped connection or a server error until the range is whole.
+ * stall, a dropped connection or a server error until the range is whole or
+ * c.signal ends it.
  */
 async function downloadRange(
   c: RangeContext,
@@ -705,7 +796,7 @@ async function downloadRange(
   let got = 0
   let tries = 0
   let quietSince = Date.now()
-  while (got < count) {
+  while (got < count && !c.signal?.aborted) {
     if (c.run.failure) throw c.run.failure
     if (tries > 0) c.run.resumed++
     tries++
@@ -717,6 +808,10 @@ async function downloadRange(
         `bytes=${start}-${end}`,
         c.etag
       )
+      if (c.signal?.aborted) {
+        res.message.destroy()
+        return
+      }
       const status = res.message.statusCode ?? 0
       if (status !== 206) {
         res.message.destroy()
@@ -743,6 +838,7 @@ async function downloadRange(
       if (err.fatal || c.run.failure) throw c.run.failure ?? err
       core.debug(`${rangeName(c)} at byte ${start}: ${reason(err)}`)
     }
+    if (c.signal?.aborted) return
     got += n
     if (n > 0) {
       quietSince = Date.now()
@@ -801,6 +897,8 @@ async function readBody(
 ): Promise<number> {
   c.run.live.add(msg)
   if (c.run.failure) msg.destroy()
+  const cut = (): void => void msg.destroy()
+  c.signal?.addEventListener('abort', cut)
   // The stall timer below replaces the socket's idle timeout, which would
   // also count the time spent writing to the disk.
   msg.socket?.setTimeout(0)
@@ -840,6 +938,7 @@ async function readBody(
   } finally {
     clearTimeout(timer)
     c.run.live.delete(msg)
+    c.signal?.removeEventListener('abort', cut)
   }
   return n
 }
