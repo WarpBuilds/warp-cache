@@ -767,15 +767,69 @@ test('a chunk that crawls from storage too comes in pieces, all at once', async 
   // Either request alone would take over 12 s.
   expect(Date.now() - began).toBeLessThan(9000)
   expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
-  // Three even pieces of the 15 MiB or so left after 3 s.
-  const [a, b, d, ...more] = startsOf(storage, 0)
-  expect(more).toEqual([])
-  expect(b - a).toBeGreaterThanOrEqual(4 * MiB)
-  expect(d - b).toBe(b - a)
-  expect(storage.maxInFlight()).toBe(3)
+  // Even pieces of what was left after 3 s, however much that was.
+  const starts = startsOf(storage, 0)
+  const rest = one[0].length - starts[0]
+  const count = Math.floor(rest / (4 * MiB))
+  expect(count).toBeGreaterThan(1)
+  expect(starts).toEqual(
+    Array.from(
+      {length: count},
+      (_, i) => starts[0] + Math.floor((rest * i) / count)
+    )
+  )
+  expect(storage.maxInFlight()).toBe(count)
 }, 20000)
 
-test('a piece storage refuses ends the others and leaves the chunk to the CDN', async () => {
+// A 12 MiB chunk whose CDN stops at 1 MiB. Once told to go on, it gets to 8 MiB,
+// past the first of storage's two pieces, then drops and refuses.
+function stopsThenRefuses(
+  data: Buffer,
+  onRefused: () => void
+): {handler: ChunkHandler; goOn: () => void} {
+  let asked = 0
+  const cdn = {
+    handler: ((_, start, _end, res) => {
+      if (asked++ > 0) {
+        answer(res, 403)
+        return onRefused()
+      }
+      res.write(data.subarray(start, MiB))
+      cdn.goOn = () => {
+        res.write(data.subarray(MiB, 8 * MiB))
+        // Closes once those bytes are sent.
+        res.socket?.end()
+      }
+    }) as ChunkHandler,
+    goOn: (): void => {}
+  }
+  return cdn
+}
+
+test('a piece storage refuses is left to the CDN, and the others go on', async () => {
+  const one = [crypto.randomBytes(12 * MiB)]
+  let finish = (): void => {}
+  const cdn = stopsThenRefuses(one[0], () => finish())
+  chunkFake = await chunkServer(one, cdn.handler)
+  storage = await chunkServer(one, (_, start, end, res) => {
+    if (end < one[0].length - 1) {
+      answer(res, 403)
+      setTimeout(() => cdn.goOn(), 200)
+      return
+    }
+    res.write(one[0].subarray(start, 9 * MiB))
+    finish = () => res.end(one[0].subarray(9 * MiB, end + 1))
+  })
+  await downloadCacheChunksConcurrent(
+    withDirect(chunkFake, storage, one),
+    archive,
+    {timeoutInMs: 15000, segmentTimeoutInMs: 60000}
+  )
+  expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
+  expect(startsOf(storage, 0).length).toBe(2)
+}, 20000)
+
+test('the last piece refused ends the others and leaves the chunk to the CDN', async () => {
   const one = [crypto.randomBytes(12 * MiB)]
   // The CDN stops at 1 MiB until storage's other piece is cut.
   let finish = (): void => {}
@@ -803,31 +857,161 @@ test('a piece storage refuses ends the others and leaves the chunk to the CDN', 
   expect(startsOf(storage, 0).length).toBe(2)
 }, 20000)
 
-test('a chunk the CDN and storage hold between them is done', async () => {
+test('a piece refused after the CDN brought it does not matter', async () => {
   const one = [crypto.randomBytes(12 * MiB)]
-  // Once storage is asked, the CDN gets past its first piece, then refuses.
-  let asked = 0
-  let more = (): void => {}
-  chunkFake = await chunkServer(one, (_, start, _end, res) => {
-    if (asked++ > 0) return answer(res, 403)
-    res.write(one[0].subarray(start, MiB))
-    more = () => {
-      res.write(one[0].subarray(MiB, 8 * MiB), () =>
-        setTimeout(() => res.socket?.destroy(), 300)
-      )
-    }
+  let refuse = (): void => {}
+  let finish = (): void => {}
+  const cdn = stopsThenRefuses(one[0], () => {
+    refuse()
+    setTimeout(() => finish(), 200)
   })
+  chunkFake = await chunkServer(one, cdn.handler)
   storage = await chunkServer(one, (_, start, end, res) => {
-    if (end < one[0].length - 1) return answer(res, 503)
-    res.end(one[0].subarray(start, end + 1))
-    more()
+    if (end < one[0].length - 1) {
+      refuse = () => answer(res, 403)
+      return
+    }
+    res.write(one[0].subarray(start, 9 * MiB))
+    finish = () => res.end(one[0].subarray(9 * MiB, end + 1))
+    setTimeout(() => cdn.goOn(), 200)
   })
   await downloadCacheChunksConcurrent(
     withDirect(chunkFake, storage, one),
     archive,
-    {timeoutInMs: 30000, segmentTimeoutInMs: 10000}
+    {timeoutInMs: 15000, segmentTimeoutInMs: 60000}
   )
   expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
+  expect(startsOf(storage, 0).length).toBe(2)
+}, 20000)
+
+test.each(['storage', 'the CDN'])(
+  'a chunk with a part both refuse, %s first, fails at once',
+  async first => {
+    const one = [crypto.randomBytes(12 * MiB)]
+    let drop = (): void => {}
+    let refuse = (): void => {}
+    let asked = 0
+    chunkFake = await chunkServer(one, (_, start, _end, res) => {
+      if (asked++ > 0) {
+        answer(res, 403)
+        setTimeout(() => refuse(), 200)
+        return
+      }
+      res.write(one[0].subarray(start, MiB))
+      drop = () => res.socket?.destroy()
+    })
+    // The second piece never answers.
+    storage = await chunkServer(one, (_, _start, end, res) => {
+      if (end === one[0].length - 1) return
+      if (first === 'storage') answer(res, 404)
+      else refuse = () => answer(res, 404)
+      setTimeout(() => drop(), 200)
+    })
+    await expect(
+      downloadCacheChunksConcurrent(
+        withDirect(chunkFake, storage, one),
+        archive,
+        {timeoutInMs: 15000, segmentTimeoutInMs: 60000}
+      )
+    ).rejects.toThrow('answered 404')
+  },
+  20000
+)
+
+test('a full disk fails the download while storage is throttled', async () => {
+  const one = [crypto.randomBytes(12 * MiB)]
+  let more = (): void => {}
+  chunkFake = await chunkServer(one, (_, start, _end, res) => {
+    res.write(one[0].subarray(start, MiB))
+    more = () => res.write(one[0].subarray(MiB, 2 * MiB))
+  })
+  const file = await fs.promises.open(archive, 'w')
+  const handles = Object.getPrototypeOf(file)
+  await file.close()
+  let write: jest.SpyInstance | undefined
+  storage = await chunkServer(one, (_, _start, _end, res) => {
+    answer(res, 429)
+    write ??= jest
+      .spyOn(handles, 'write')
+      .mockRejectedValue(new Error('ENOSPC: no space left on device'))
+    more()
+  })
+  await expect(
+    downloadCacheChunksConcurrent(
+      withDirect(chunkFake, storage, one),
+      archive,
+      {
+        timeoutInMs: 15000,
+        segmentTimeoutInMs: 60000
+      }
+    )
+  ).rejects.toThrow('ENOSPC')
+}, 20000)
+
+test('a chunk the CDN and storage hold between them is done', async () => {
+  const one = [crypto.randomBytes(12 * MiB)]
+  const cdn = stopsThenRefuses(one[0], () => {})
+  chunkFake = await chunkServer(one, cdn.handler)
+  // Storage keeps failing the first piece.
+  storage = await chunkServer(one, (_, start, end, res) => {
+    if (end < one[0].length - 1) return answer(res, 503)
+    res.end(one[0].subarray(start, end + 1))
+    cdn.goOn()
+  })
+  await downloadCacheChunksConcurrent(
+    withDirect(chunkFake, storage, one),
+    archive,
+    {timeoutInMs: 15000, segmentTimeoutInMs: 10000}
+  )
+  expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
+  expect(new Set(startsOf(storage, 0)).size).toBe(2)
+}, 20000)
+
+test.each(['the wrong length', 'no length'])(
+  'a piece answered with %s is not used',
+  async length => {
+    const one = [crypto.randomBytes(6 * MiB)]
+    chunkFake = await chunkServer(one, (_, start, end, res) =>
+      crawl(one[0], start, end, res, 45)
+    )
+    // The start of the chunk, under the piece's Content-Range.
+    storage = await chunkServer(one, (_, start, end, res) => {
+      if (length === 'no length') res.removeHeader('Content-Length')
+      else res.setHeader('Content-Length', String(one[0].length))
+      res.write(one[0].subarray(0, end - start + 1))
+    })
+    await downloadCacheChunksConcurrent(
+      withDirect(chunkFake, storage, one),
+      archive,
+      {timeoutInMs: 30000, segmentTimeoutInMs: 60000}
+    )
+    expect(storage.requests.length).toBe(1)
+    expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
+  },
+  20000
+)
+
+test('a chunk the CDN resumes from its start fails the download', async () => {
+  const one = [crypto.randomBytes(12 * MiB)]
+  let asked = 0
+  chunkFake = await chunkServer(one, (_, start, _end, res) => {
+    if (asked++ === 0) {
+      res.write(one[0].subarray(start, MiB))
+      res.socket?.end()
+      return
+    }
+    // The chunk's start, under the rest's Content-Range, and then stuck.
+    res.setHeader('Content-Length', String(one[0].length))
+    res.write(one[0].subarray(0, MiB))
+  })
+  storage = await chunkServer(one)
+  await expect(
+    downloadCacheChunksConcurrent(
+      withDirect(chunkFake, storage, one),
+      archive,
+      {timeoutInMs: 15000, segmentTimeoutInMs: 60000}
+    )
+  ).rejects.toThrow('answered with 12582912 bytes')
 }, 20000)
 
 test('a crawling chunk the CDN finishes first does not wait for storage', async () => {
