@@ -991,28 +991,50 @@ test.each(['the wrong length', 'no length'])(
   20000
 )
 
-test('a chunk the CDN resumes from its start fails the download', async () => {
-  const one = [crypto.randomBytes(12 * MiB)]
-  let asked = 0
-  chunkFake = await chunkServer(one, (_, start, _end, res) => {
-    if (asked++ === 0) {
-      res.write(one[0].subarray(start, MiB))
-      res.socket?.end()
-      return
-    }
-    // The chunk's start, under the rest's Content-Range, and then stuck.
-    res.setHeader('Content-Length', String(one[0].length))
-    res.write(one[0].subarray(0, MiB))
-  })
-  storage = await chunkServer(one)
-  await expect(
-    downloadCacheChunksConcurrent(
+test.each([12 * MiB, MiB])(
+  'a chunk the CDN resumes from its start, as %i bytes, comes from storage',
+  async length => {
+    const one = [crypto.randomBytes(12 * MiB)]
+    let asked = 0
+    chunkFake = await chunkServer(one, (_, start, _end, res) => {
+      if (asked++ === 0) {
+        res.write(one[0].subarray(start, MiB))
+        res.socket?.end()
+        return
+      }
+      // The chunk's start, under the rest's Content-Range.
+      res.setHeader('Content-Length', String(length))
+      res.write(one[0].subarray(0, MiB))
+    })
+    storage = await chunkServer(one)
+    await downloadCacheChunksConcurrent(
       withDirect(chunkFake, storage, one),
       archive,
       {timeoutInMs: 15000, segmentTimeoutInMs: 60000}
     )
-  ).rejects.toThrow('answered with 12582912 bytes')
-}, 20000)
+    expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
+  },
+  20000
+)
+
+test('a chunk without a direct link is asked again after a wrong length', async () => {
+  const one = [crypto.randomBytes(2 * MiB)]
+  let asked = 0
+  chunkFake = await chunkServer(one, (_, start, end, res) => {
+    if (asked++ > 0) {
+      res.end(one[0].subarray(start, end + 1))
+      return
+    }
+    res.setHeader('Content-Length', String(MiB))
+    res.end(Buffer.alloc(MiB))
+  })
+  await downloadCacheChunksConcurrent(listed(chunkFake, one), archive, {
+    timeoutInMs: 15000,
+    segmentTimeoutInMs: 10000
+  })
+  expect(startsOf(chunkFake, 0)).toEqual([0, 0])
+  expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
+})
 
 test('a crawling chunk the CDN finishes first does not wait for storage', async () => {
   const one = [crypto.randomBytes(3 * MiB)]

@@ -916,14 +916,15 @@ async function downloadRange(
           `${rangeName(c)} request for bytes ${start}-${end} answered "${contentRange}"`
         )
       }
+      // A chunk's answer of the wrong length holds the wrong bytes, and storage
+      // can finish the chunk before that shows. So none of it is written.
       const length = res.message.headers['content-length']
-      const extra = Number(length) - (end - start + 1)
-      // A chunk storage helps with can be done before the CDN's body runs over.
-      if (c.needsLength ? extra !== 0 : c.directUrl && extra > 0) {
+      const known = length !== undefined || c.needsLength
+      if (c.chunk && known && Number(length) !== end - start + 1) {
         res.message.destroy()
-        throw fatal(
-          `${rangeName(c)} request for bytes ${start}-${end} answered with ${length ?? 'an unknown number of'} bytes`
-        )
+        const message = `${rangeName(c)} request for bytes ${start}-${end} answered with ${length ?? 'an unknown number of'} bytes`
+        // The CDN is asked again. Storage isn't: the CDN has the bytes too.
+        throw c.needsLength ? fatal(message) : new Error(message)
       }
       n = await readBody(c, res.message, start, end - start + 1)
     } catch (err) {
