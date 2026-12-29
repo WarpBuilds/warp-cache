@@ -853,6 +853,58 @@ test('storage is not asked while another chunk waits for a connection', async ()
   expect(storage.requests).toEqual([])
 }, 20000)
 
+test('storage is not asked when every chunk is as slow', async () => {
+  const slow = [1, 3, 3].map(n => crypto.randomBytes(n * MiB))
+  chunkFake = await chunkServer(slow, (chunk, start, end, res) =>
+    crawl(slow[chunk], start, end, res)
+  )
+  storage = await chunkServer(slow)
+  // The first chunk finishes before the others have been slow for 3 s.
+  await downloadCacheChunksConcurrent(
+    withDirect(chunkFake, storage, slow),
+    archive,
+    {timeoutInMs: 30000, segmentTimeoutInMs: 60000}
+  )
+  expect(Buffer.compare(fs.readFileSync(archive), Buffer.concat(slow))).toBe(0)
+  expect(storage.requests).toEqual([])
+}, 20000)
+
+test('chunks that are all stuck come from storage, one at a time', async () => {
+  const stuck = [crypto.randomBytes(MiB), crypto.randomBytes(MiB)]
+  chunkFake = await chunkServer(stuck, () => {}) // no headers, ever
+  storage = await chunkServer(stuck, (chunk, start, end, res) =>
+    crawl(stuck[chunk], start, end, res, 40)
+  )
+  await downloadCacheChunksConcurrent(
+    withDirect(chunkFake, storage, stuck),
+    archive,
+    {timeoutInMs: 30000, segmentTimeoutInMs: 60000}
+  )
+  expect(Buffer.compare(fs.readFileSync(archive), Buffer.concat(stuck))).toBe(0)
+  expect(storage.requests.map(r => r.chunk).sort()).toEqual([0, 1])
+  expect(storage.maxInFlight()).toBe(1)
+}, 20000)
+
+test('a chunk storage refuses does not keep it from the next one', async () => {
+  const two = [crypto.randomBytes(4 * MiB), crypto.randomBytes(4 * MiB)]
+  chunkFake = await chunkServer(two, (chunk, start, end, res) =>
+    crawl(two[chunk], start, end, res)
+  )
+  let refused: number | undefined
+  storage = await chunkServer(two, (chunk, start, end, res) => {
+    refused ??= chunk
+    if (chunk === refused) answer(res, 403)
+    else res.end(two[chunk].subarray(start, end + 1))
+  })
+  await downloadCacheChunksConcurrent(
+    withDirect(chunkFake, storage, two),
+    archive,
+    {timeoutInMs: 30000, segmentTimeoutInMs: 60000}
+  )
+  expect(Buffer.compare(fs.readFileSync(archive), Buffer.concat(two))).toBe(0)
+  expect(storage.requests.map(r => r.chunk).sort()).toEqual([0, 1])
+}, 20000)
+
 // A signed URL's query, as the cache service hands them out.
 const signature = 'verify=1797340000-SECRETMAC&X-Amz-Signature=SECRETSIG'
 

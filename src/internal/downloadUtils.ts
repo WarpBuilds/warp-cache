@@ -535,8 +535,11 @@ async function downloadObjects(
         if (r.done) return
         waiting--
         const [c, offset, count] = r.value
-        if (c.directUrl) await downloadChunk(c, c.directUrl, () => waiting === 0)
-        else await downloadRange(c, offset, count)
+        if (c.directUrl) {
+          await downloadChunk(c, c.directUrl, () => waiting === 0)
+        } else {
+          await downloadRange(c, offset, count)
+        }
       }
     }
     await Promise.all(
@@ -577,6 +580,10 @@ class Run {
   failure: Error | undefined
   resumed = 0
   crawled = 0
+  // Whether a chunk is being asked of storage: one is at a time.
+  askingStorage = false
+  // The speeds of the chunks that finished, in bytes per second.
+  readonly speeds: number[] = []
   readonly live = new Set<IncomingMessage>()
   private readonly ended = new AbortController()
   private readonly timer: NodeJS.Timeout
@@ -703,17 +710,26 @@ function* blocks(
   }
 }
 
-// A chunk crawls when it brings less than crawlBytes in crawlSeconds: 3 MiB/s.
+// A chunk crawls when it brings less than crawlBytes in crawlSeconds, 3 MiB/s,
+// and runs at under a quarter of the median speed of the chunks that finished.
 const crawlSeconds = 3
 const crawlBytes = crawlSeconds * 3 * 1024 * 1024
+
+function median(values: number[]): number | undefined {
+  return [...values].sort((a, b) => a - b)[values.length >> 1]
+}
 
 /**
  * Downloads a chunk from the CDN and, if it crawls once no chunk is waiting for
  * a connection, asks storage for the rest of it as well. The CDN's request goes
  * on, since storage may be the slow part: whichever finishes first ends the
  * other. Both write the same bytes at the same offsets. A second request to the
- * CDN can crawl along with the first, so that is not tried. If one of them fails, the chunk is
- * left to the other.
+ * CDN can crawl along with the first, so that is not tried. If one of them
+ * fails, the chunk is left to the other.
+ *
+ * On a slow connection every chunk is slow, and asking for them twice only makes
+ * it slower. So a chunk is compared with the ones that finished, if any did, and
+ * storage is asked for one chunk at a time.
  */
 async function downloadChunk(
   c: RangeContext,
@@ -721,6 +737,8 @@ async function downloadChunk(
   noneWaiting: () => boolean
 ): Promise<void> {
   const done = new AbortController()
+  const began = Date.now()
+  let asking = false
   // How much of the chunk, from its start, has been written. Storage's request
   // starts here, so whichever of the two is ahead moves it.
   let reached = 0
@@ -748,8 +766,12 @@ async function downloadChunk(
       await delay(1000, undefined, {signal: done.signal}).catch(() => undefined)
       seen.push(reached)
       if (seen.length <= crawlSeconds) continue
-      const slow = reached - seen[seen.length - 1 - crawlSeconds] < crawlBytes
-      if (slow && noneWaiting() && reached < c.length) break
+      const got = reached - seen[seen.length - 1 - crawlSeconds]
+      const usual = median(c.run.speeds) ?? Infinity
+      const slow = got < crawlBytes && got / crawlSeconds < usual / 4
+      if (slow && !c.run.askingStorage && noneWaiting() && reached < c.length) {
+        break
+      }
     }
     return !done.signal.aborted
   }
@@ -762,19 +784,23 @@ async function downloadChunk(
   const fromStorage = async (): Promise<void> => {
     if (await crawls()) {
       c.run.crawled++
+      asking = c.run.askingStorage = true
       storage = get(directUrl, reached)
       try {
         return await storage
       } catch (err) {
         core.debug(`${rangeName(c)} from storage: ${reason(err)}`)
+        asking = c.run.askingStorage = false
       }
     }
     await fromCdn
   }
   try {
     await Promise.race([fromCdn, fromStorage()])
+    c.run.speeds.push((c.length * 1000) / Math.max(Date.now() - began, 1))
   } finally {
     done.abort()
+    if (asking) c.run.askingStorage = false
   }
 }
 
