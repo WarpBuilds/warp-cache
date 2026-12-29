@@ -731,11 +731,10 @@ test('the rest of a crawling chunk comes from storage', async () => {
   })
   storage = await chunkServer(chunkBodies)
   const began = Date.now()
-  await downloadCacheChunksConcurrent(
-    withDirect(chunkFake, storage),
-    archive,
-    {timeoutInMs: 30000, segmentTimeoutInMs: 60000}
-  )
+  await downloadCacheChunksConcurrent(withDirect(chunkFake, storage), archive, {
+    timeoutInMs: 30000,
+    segmentTimeoutInMs: 60000
+  })
   // The crawl alone would take over 14 s.
   expect(Date.now() - began).toBeLessThan(8000)
   expect(
@@ -749,6 +748,86 @@ test('the rest of a crawling chunk comes from storage', async () => {
   expect(info.mock.calls.flat()).toContain(
     'Cache download asked storage directly for the rest of 1 slow chunk(s)'
   )
+}, 20000)
+
+test('a chunk that crawls from storage too comes in pieces, all at once', async () => {
+  const one = [crypto.randomBytes(20 * MiB)]
+  chunkFake = await chunkServer(one, (_, start, end, res) =>
+    crawl(one[0], start, end, res, 40)
+  )
+  storage = await chunkServer(one, (_, start, end, res) =>
+    crawl(one[0], start, end, res, 40)
+  )
+  const began = Date.now()
+  await downloadCacheChunksConcurrent(
+    withDirect(chunkFake, storage, one),
+    archive,
+    {timeoutInMs: 30000, segmentTimeoutInMs: 60000}
+  )
+  // Either request alone would take over 12 s.
+  expect(Date.now() - began).toBeLessThan(9000)
+  expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
+  // Three even pieces of the 15 MiB or so left after 3 s.
+  const [a, b, d, ...more] = startsOf(storage, 0)
+  expect(more).toEqual([])
+  expect(b - a).toBeGreaterThanOrEqual(4 * MiB)
+  expect(d - b).toBe(b - a)
+  expect(storage.maxInFlight()).toBe(3)
+}, 20000)
+
+test('a piece storage refuses ends the others and leaves the chunk to the CDN', async () => {
+  const one = [crypto.randomBytes(12 * MiB)]
+  // The CDN stops at 1 MiB until storage's other piece is cut.
+  let finish = (): void => {}
+  chunkFake = await chunkServer(one, (_, start, end, res) => {
+    res.write(one[0].subarray(start, MiB))
+    finish = () => res.end(one[0].subarray(MiB, end + 1))
+  })
+  storage = await chunkServer(one, (_, start, end, res) => {
+    if (end === one[0].length - 1) {
+      setTimeout(() => answer(res, 403), 200)
+      return
+    }
+    res.on('close', () => finish())
+    crawl(one[0], start, end, res)
+  })
+  const began = Date.now()
+  await downloadCacheChunksConcurrent(
+    withDirect(chunkFake, storage, one),
+    archive,
+    {timeoutInMs: 30000, segmentTimeoutInMs: 60000}
+  )
+  // The other piece alone would take over 8 s.
+  expect(Date.now() - began).toBeLessThan(6000)
+  expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
+  expect(startsOf(storage, 0).length).toBe(2)
+}, 20000)
+
+test('a chunk the CDN and storage hold between them is done', async () => {
+  const one = [crypto.randomBytes(12 * MiB)]
+  // Once storage is asked, the CDN gets past its first piece, then refuses.
+  let asked = 0
+  let more = (): void => {}
+  chunkFake = await chunkServer(one, (_, start, _end, res) => {
+    if (asked++ > 0) return answer(res, 403)
+    res.write(one[0].subarray(start, MiB))
+    more = () => {
+      res.write(one[0].subarray(MiB, 8 * MiB), () =>
+        setTimeout(() => res.socket?.destroy(), 300)
+      )
+    }
+  })
+  storage = await chunkServer(one, (_, start, end, res) => {
+    if (end < one[0].length - 1) return answer(res, 503)
+    res.end(one[0].subarray(start, end + 1))
+    more()
+  })
+  await downloadCacheChunksConcurrent(
+    withDirect(chunkFake, storage, one),
+    archive,
+    {timeoutInMs: 30000, segmentTimeoutInMs: 10000}
+  )
+  expect(Buffer.compare(fs.readFileSync(archive), one[0])).toBe(0)
 }, 20000)
 
 test('a crawling chunk the CDN finishes first does not wait for storage', async () => {
@@ -988,15 +1067,16 @@ async function slowFirstWrite(hold: () => Promise<void>): Promise<void> {
   const proto = Object.getPrototypeOf(handle)
   const write = proto.write
   let first = true
-  jest
-    .spyOn(proto, 'write')
-    .mockImplementation(async function (this: unknown, ...args: unknown[]) {
-      if (first) {
-        first = false
-        await hold()
-      }
-      return write.apply(this, args)
-    })
+  jest.spyOn(proto, 'write').mockImplementation(async function (
+    this: unknown,
+    ...args: unknown[]
+  ) {
+    if (first) {
+      first = false
+      await hold()
+    }
+    return write.apply(this, args)
+  })
 }
 
 async function downloadBigBody(timeoutInMs: number): Promise<void> {

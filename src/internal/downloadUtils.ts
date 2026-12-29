@@ -458,7 +458,7 @@ export interface ArchiveObject {
  * Downloads a cache stored as separate chunk objects into one archive, each
  * chunk after the ones before it and each with one request, so a CDN miss
  * fills a chunk with one fetch from storage. A chunk that crawls at the end is
- * also asked for from storage directly. The chunks share one set of
+ * also asked for from storage directly, in pieces. The chunks share one set of
  * connections and one deadline. The sizes come from the cache service, so
  * there is no size probe, and chunks are written once, so no If-Match.
  */
@@ -714,6 +714,8 @@ function* blocks(
 // and runs at under a quarter of the median speed of the chunks that finished.
 const crawlSeconds = 3
 const crawlBytes = crawlSeconds * 3 * 1024 * 1024
+// The most requests the rest of a crawling chunk is split into.
+const maxPieces = 8
 
 function median(values: number[]): number | undefined {
   return [...values].sort((a, b) => a - b)[values.length >> 1]
@@ -721,11 +723,11 @@ function median(values: number[]): number | undefined {
 
 /**
  * Downloads a chunk from the CDN and, if it crawls once no chunk is waiting for
- * a connection, asks storage for the rest of it as well. The CDN's request goes
- * on, since storage may be the slow part: whichever finishes first ends the
- * other. Both write the same bytes at the same offsets. A second request to the
- * CDN can crawl along with the first, so that is not tried. If one of them
- * fails, the chunk is left to the other.
+ * a connection, asks storage for the rest of it as well. Storage can crawl too,
+ * so it is asked for the rest in pieces, all at once: each piece that crawls is
+ * a short one. The CDN's request goes on. The chunk is done once every byte of it
+ * is written, whoever brought it: both write the same bytes at the same offsets.
+ * If one of them fails, the chunk is left to the other.
  *
  * On a slow connection every chunk is slow, and asking for them twice only makes
  * it slower. So a chunk is compared with the ones that finished, if any did, and
@@ -737,70 +739,111 @@ async function downloadChunk(
   noneWaiting: () => boolean
 ): Promise<void> {
   const done = new AbortController()
+  // Ends storage's requests: when the chunk is done, or when one of them fails.
+  const stopStorage = new AbortController()
   const began = Date.now()
   let asking = false
-  // How much of the chunk, from its start, has been written. Storage's request
-  // starts here, so whichever of the two is ahead moves it.
-  let reached = 0
-  const get = async (url: string, from: number): Promise<void> => {
-    let at = from
-    await downloadRange(
+  // Lets another chunk ask storage, unless this one already has.
+  const release = (): void => {
+    if (asking) asking = c.run.askingStorage = false
+  }
+  // Where the CDN's request and each of storage's began, and has reached.
+  const cdn = {from: 0, at: 0}
+  const pieces: (typeof cdn)[] = []
+  let counted = 0
+  let isWhole = (): void => {}
+  const whole = new Promise<void>(resolve => (isWhole = resolve))
+  const get = async (
+    url: string,
+    part: typeof cdn,
+    count: number,
+    signal: AbortSignal
+  ): Promise<void> =>
+    downloadRange(
       {
         ...c,
         archiveLocation: url,
-        signal: done.signal,
+        signal,
         onBytes: n => {
-          at += n
-          if (at <= reached) return
-          c.onBytes(at - reached)
-          reached = at
+          part.at += n
+          // Bytes that both brought count once.
+          const written = pieces.reduce(
+            (sum, p) => sum + Math.max(p.at - Math.max(p.from, cdn.at), 0),
+            cdn.at
+          )
+          c.onBytes(written - counted)
+          counted = written
+          if (pieces.length > 0 && counted === c.length) isWhole()
         }
       },
-      from,
-      c.length - from
+      part.from,
+      count
     )
+  const getRest = async (from: number): Promise<void> => {
+    // At least 4 MiB each, unless less than that is left.
+    const rest = c.length - from
+    const count = Math.min(Math.floor(rest / blockSize), maxPieces)
+    const size = Math.ceil(rest / Math.max(count, 1))
+    for (let at = from; at < c.length; at += size) pieces.push({from: at, at})
+    try {
+      await Promise.all(
+        pieces.map(async p =>
+          get(
+            directUrl,
+            p,
+            Math.min(size, c.length - p.from),
+            stopStorage.signal
+          )
+        )
+      )
+    } finally {
+      stopStorage.abort()
+    }
   }
   const crawls = async (): Promise<boolean> => {
-    const seen = [reached]
+    const seen = [cdn.at]
     while (!done.signal.aborted) {
       await delay(1000, undefined, {signal: done.signal}).catch(() => undefined)
-      seen.push(reached)
+      seen.push(cdn.at)
       if (seen.length <= crawlSeconds) continue
-      const got = reached - seen[seen.length - 1 - crawlSeconds]
+      const got = cdn.at - seen[seen.length - 1 - crawlSeconds]
       const usual = median(c.run.speeds) ?? Infinity
       const slow = got < crawlBytes && got / crawlSeconds < usual / 4
-      if (slow && !c.run.askingStorage && noneWaiting() && reached < c.length) {
+      if (slow && !c.run.askingStorage && noneWaiting() && cdn.at < c.length) {
         break
       }
     }
     return !done.signal.aborted
   }
   let storage: Promise<void> | undefined
-  const fromCdn = get(c.archiveLocation, 0).catch(async err => {
-    if (!storage || c.run.failure) throw err
-    core.debug(`${rangeName(c)} from the CDN: ${reason(err)}`)
-    await storage
-  })
+  const fromCdn = get(c.archiveLocation, cdn, c.length, done.signal).catch(
+    async err => {
+      if (!storage || c.run.failure) throw err
+      core.debug(`${rangeName(c)} from the CDN: ${reason(err)}`)
+      await storage
+    }
+  )
   const fromStorage = async (): Promise<void> => {
     if (await crawls()) {
       c.run.crawled++
       asking = c.run.askingStorage = true
-      storage = get(directUrl, reached)
+      storage = getRest(cdn.at)
       try {
         return await storage
       } catch (err) {
         core.debug(`${rangeName(c)} from storage: ${reason(err)}`)
-        asking = c.run.askingStorage = false
+        release()
       }
     }
     await fromCdn
   }
   try {
-    await Promise.race([fromCdn, fromStorage()])
+    await Promise.race([whole, fromCdn, fromStorage()])
     c.run.speeds.push((c.length * 1000) / Math.max(Date.now() - began, 1))
   } finally {
     done.abort()
-    if (asking) c.run.askingStorage = false
+    stopStorage.abort()
+    release()
   }
 }
 
