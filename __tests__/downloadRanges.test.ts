@@ -1482,7 +1482,7 @@ test('time spent waiting on the disk is not a stall', async () => {
 
 test('the archive is written a MiB at a time', async () => {
   await streamingServer()
-  const handle = await fs.promises.open(archive, 'w')
+  const handle = await fs.promises.open(__filename)
   await handle.close()
   const write = jest.spyOn(Object.getPrototypeOf(handle), 'write')
   await downloadBigBody(5000)
@@ -1495,7 +1495,7 @@ test('a chunk is done only once the disk has all of it', async () => {
     crawl(one[0], start, end, res)
   )
   storage = await chunkServer(one)
-  const handle = await fs.promises.open(archive, 'w')
+  const handle = await fs.promises.open(__filename)
   await handle.close()
   const proto = Object.getPrototypeOf(handle)
   const write = proto.write
