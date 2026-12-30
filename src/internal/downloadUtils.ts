@@ -444,6 +444,8 @@ export async function downloadCacheHttpClientConcurrent(
 
 export interface ArchiveObject {
   url: string
+  // Reads the same chunk straight from storage: see downloadChunk.
+  directUrl?: string
   size: number
   // The object's version from the size probe: every range must be of it.
   etag?: string
@@ -455,7 +457,8 @@ export interface ArchiveObject {
 /**
  * Downloads a cache stored as separate chunk objects into one archive, each
  * chunk after the ones before it and each with one request, so a CDN miss
- * fills a chunk with one fetch from storage. The chunks share one set of
+ * fills a chunk with one fetch from storage. A chunk that crawls at the end is
+ * also asked for from storage directly, in pieces. The chunks share one set of
  * connections and one deadline. The sizes come from the cache service, so
  * there is no size probe, and chunks are written once, so no If-Match.
  */
@@ -468,6 +471,10 @@ export async function downloadCacheChunksConcurrent(
 }
 
 const blockSize = 4 * 1024 * 1024
+
+// A body is written this much at a time. It arrives in pieces of 16 to 64 KiB,
+// and on Windows writing each one alone takes longer than downloading it.
+const writeSize = 1024 * 1024
 
 /**
  * Downloads the objects plan returns, one after another in the archive. plan
@@ -505,6 +512,7 @@ async function downloadObjects(
       const c: RangeContext = {
         run,
         archiveLocation: o.url,
+        directUrl: o.directUrl,
         etag: o.etag,
         chunk: o.chunk,
         fd: archiveDescriptor,
@@ -520,20 +528,24 @@ async function downloadObjects(
       return c
     })
     const ranges = blocks(contexts)
+    let waiting = objects.reduce(
+      (n, o) => n + (o.chunk === undefined ? Math.ceil(o.size / blockSize) : 1),
+      0
+    )
+    const workers = Math.min(options.downloadConcurrency ?? 10, waiting)
     const worker = async (): Promise<void> => {
       while (!run.failure) {
         const r = ranges.next()
         if (r.done) return
-        await downloadRange(...r.value)
+        waiting--
+        const [c, offset, count] = r.value
+        if (c.directUrl) {
+          await downloadChunk(c, c.directUrl, () => waiting === 0)
+        } else {
+          await downloadRange(c, offset, count)
+        }
       }
     }
-    const workers = Math.min(
-      options.downloadConcurrency ?? 10,
-      objects.reduce(
-        (n, o) => n + (o.chunk === undefined ? Math.ceil(o.size / blockSize) : 1),
-        0
-      )
-    )
     await Promise.all(
       Array.from({length: workers}, async () =>
         worker().catch(err => run.fail(err))
@@ -543,6 +555,16 @@ async function downloadObjects(
     if (bytesDownloaded !== length) {
       throw new Error(
         `Cache download ended with ${bytesDownloaded} of ${length} bytes`
+      )
+    }
+    if (run.crawled > 0) {
+      core.info(
+        `Cache download asked storage directly for the rest of ${run.crawled} slow chunk(s)`
+      )
+    }
+    if (run.refused > 0) {
+      core.info(
+        `Cache download asked storage directly for ${run.refused} chunk(s) the CDN refused`
       )
     }
     if (run.resumed > 0) {
@@ -566,6 +588,13 @@ async function downloadObjects(
 class Run {
   failure: Error | undefined
   resumed = 0
+  crawled = 0
+  // The chunks the CDN refused, so storage brought them.
+  refused = 0
+  // Whether a chunk is being asked of storage: one is at a time.
+  askingStorage = false
+  // The speeds of the chunks that finished, in bytes per second.
+  readonly speeds: number[] = []
   readonly live = new Set<IncomingMessage>()
   private readonly ended = new AbortController()
   private readonly timer: NodeJS.Timeout
@@ -599,9 +628,10 @@ class Run {
 
   close(): void {
     clearTimeout(this.timer)
+    this.ended.abort()
   }
 
-  // Waits ms, or less if the download fails first.
+  // Waits ms, or less if the download ends first.
   async sleep(ms: number): Promise<void> {
     await delay(ms, undefined, {signal: this.ended.signal}).catch(
       () => undefined
@@ -657,8 +687,13 @@ async function probeSize(
 interface RangeContext {
   run: Run
   archiveLocation: string
+  directUrl?: string
   // The archive's version from the size probe: every range must be of it.
   etag?: string
+  // Ends this range early, without failing the download.
+  signal?: AbortSignal
+  // Refuses an answer that doesn't say it is as long as the range.
+  needsLength?: boolean
   // The object's chunk number, when the archive comes in chunks.
   chunk?: number
   fd: fs.promises.FileHandle
@@ -666,6 +701,8 @@ interface RangeContext {
   base: number
   length: number
   stallMs: number
+  // Whether to write bytes as they come, not writeSize at a time.
+  writeAtOnce?: () => boolean
   onBytes: (n: number) => void
 }
 
@@ -688,13 +725,178 @@ function* blocks(
   }
 }
 
+// A chunk crawls when it brings less than crawlBytes in crawlSeconds, 3 MiB/s,
+// and runs at under a quarter of the median speed of the chunks that finished.
+const crawlSeconds = 3
+const crawlBytes = crawlSeconds * 3 * 1024 * 1024
+// The most requests the rest of a crawling chunk is split into.
+const maxPieces = 8
+
+function median(values: number[]): number | undefined {
+  return [...values].sort((a, b) => a - b)[values.length >> 1]
+}
+
+/**
+ * Downloads a chunk from the CDN and, if it crawls once no chunk is waiting for
+ * a connection, asks storage for the rest of it as well. Storage can crawl too,
+ * so it is asked for the rest in pieces, all at once: each piece that crawls is
+ * a short one. The CDN's request goes on. The chunk is done once every byte of it
+ * is written, whoever brought it: both write the same bytes at the same offsets.
+ * What storage refuses is left to the CDN, and the rest to storage if the CDN
+ * fails.
+ *
+ * A chunk the CDN refuses comes from storage at once, all of it, so nothing a
+ * failing CDN sent is kept. It is one request: the CDN may be refusing every
+ * chunk.
+ *
+ * On a slow connection every chunk is slow, and asking for them twice only makes
+ * it slower. So a chunk is compared with the ones that finished, if any did, and
+ * storage is asked for one chunk at a time.
+ */
+async function downloadChunk(
+  c: RangeContext,
+  directUrl: string,
+  noneWaiting: () => boolean
+): Promise<void> {
+  const done = new AbortController()
+  // Ends storage's requests: when the chunk is done, or can't be.
+  const stopStorage = new AbortController()
+  const began = Date.now()
+  let asking = false
+  // Lets another chunk ask storage, unless this one already has.
+  const release = (): void => {
+    if (asking) asking = c.run.askingStorage = false
+  }
+  // Where the CDN's request and each of storage's began, and has reached.
+  const cdn = {from: 0, at: 0, end: c.length}
+  const pieces: (typeof cdn)[] = []
+  let counted = 0
+  let isWhole = (): void => {}
+  const whole = new Promise<void>(resolve => (isWhole = resolve))
+  const get = async (
+    url: string,
+    part: typeof cdn,
+    signal: AbortSignal
+  ): Promise<void> =>
+    downloadRange(
+      {
+        ...c,
+        archiveLocation: url,
+        signal,
+        // Its bytes go over the CDN's, so they must be known to be the right ones.
+        needsLength: url === directUrl,
+        // Once storage is asked, the chunk may be waiting for a few of the CDN's
+        // bytes, for a piece storage refuses.
+        writeAtOnce: () => part === cdn && pieces.length > 0,
+        onBytes: n => {
+          part.at += n
+          // Bytes that both brought count once.
+          const written = pieces.reduce(
+            (sum, p) => sum + Math.max(p.at - Math.max(p.from, cdn.at), 0),
+            cdn.at
+          )
+          c.onBytes(written - counted)
+          counted = written
+          if (pieces.length > 0 && counted === c.length) isWhole()
+        }
+      },
+      part.from,
+      part.end - part.from
+    )
+  // The pieces storage refused. The CDN has to bring those.
+  const refused: {end: number; err: Error}[] = []
+  let cdnFailed = false
+  const checkRefused = (): void => {
+    const missing = refused.find(p => cdn.at < p.end)
+    if (missing) throw missing.err
+  }
+  const getRest = async (from: number, most: number): Promise<void> => {
+    // At least 4 MiB each, unless less than that is left.
+    const rest = c.length - from
+    const count = Math.max(Math.min(Math.floor(rest / blockSize), most), 1)
+    const start = (i: number): number => from + Math.floor((rest * i) / count)
+    for (let i = 0; i < count; i++) {
+      pieces.push({from: start(i), at: start(i), end: start(i + 1)})
+    }
+    try {
+      await Promise.all(
+        pieces.map(async p =>
+          get(directUrl, p, stopStorage.signal).catch(err => {
+            refused.push({end: p.end, err})
+            // Without the last piece the CDN has to go all the way, so the others
+            // are no use.
+            if (cdnFailed || p.end === c.length) checkRefused()
+          })
+        )
+      )
+      checkRefused()
+    } finally {
+      stopStorage.abort()
+    }
+  }
+  const crawls = async (): Promise<boolean> => {
+    const seen = [cdn.at]
+    while (!done.signal.aborted && !cdnFailed) {
+      await delay(1000, undefined, {signal: done.signal}).catch(() => undefined)
+      seen.push(cdn.at)
+      if (seen.length <= crawlSeconds) continue
+      const got = cdn.at - seen[seen.length - 1 - crawlSeconds]
+      const usual = median(c.run.speeds) ?? Infinity
+      const slow = got < crawlBytes && got / crawlSeconds < usual / 4
+      if (slow && !c.run.askingStorage && noneWaiting() && cdn.at < c.length) {
+        break
+      }
+    }
+    return !done.signal.aborted && !cdnFailed
+  }
+  let storage: Promise<void> | undefined
+  const fromCdn = get(c.archiveLocation, cdn, done.signal).catch(async err => {
+    // Only a refusal has a status here. After any other error what the CDN brought
+    // may be wrong, or it took minutes of retries, and going through those for
+    // every chunk is worse than no cache.
+    if (c.run.failure || (!storage && err.status === undefined)) throw err
+    core.debug(`${rangeName(c)} from the CDN: ${reason(err)}`)
+    cdnFailed = true
+    if (storage) {
+      checkRefused()
+    } else {
+      c.run.refused++
+      storage = getRest(0, 1)
+    }
+    await storage
+  })
+  const fromStorage = async (): Promise<void> => {
+    if (await crawls()) {
+      c.run.crawled++
+      asking = c.run.askingStorage = true
+      storage = getRest(cdn.at, maxPieces)
+      try {
+        return await storage
+      } catch (err) {
+        core.debug(`${rangeName(c)} from storage: ${reason(err)}`)
+        release()
+      }
+    }
+    await fromCdn
+  }
+  try {
+    await Promise.race([whole, fromCdn, fromStorage()])
+    c.run.speeds.push((c.length * 1000) / Math.max(Date.now() - began, 1))
+  } finally {
+    done.abort()
+    stopStorage.abort()
+    release()
+  }
+}
+
 // How long a range may go with no bytes at all, across its retries, before it
 // fails the download.
 const maxQuietMs = 120000
 
 /**
  * Downloads bytes offset..offset+count-1 into the archive, resuming after a
- * stall, a dropped connection or a server error until the range is whole.
+ * stall, a dropped connection or a server error until the range is whole or
+ * c.signal ends it.
  */
 async function downloadRange(
   c: RangeContext,
@@ -705,7 +907,7 @@ async function downloadRange(
   let got = 0
   let tries = 0
   let quietSince = Date.now()
-  while (got < count) {
+  while (got < count && !c.signal?.aborted) {
     if (c.run.failure) throw c.run.failure
     if (tries > 0) c.run.resumed++
     tries++
@@ -717,17 +919,19 @@ async function downloadRange(
         `bytes=${start}-${end}`,
         c.etag
       )
+      if (c.signal?.aborted) {
+        res.message.destroy()
+        return
+      }
       const status = res.message.statusCode ?? 0
       if (status !== 206) {
         res.message.destroy()
         if (status === 412) {
           throw fatal('The cache archive changed while it was downloading')
         }
-        if (!retryable(status)) {
-          throw fatal(`${rangeName(c)} request answered ${status}`)
-        }
+        const message = `${rangeName(c)} request answered ${status}`
         throw Object.assign(
-          new Error(`${rangeName(c)} request answered ${status}`),
+          retryable(status) ? new Error(message) : fatal(message),
           {status}
         )
       }
@@ -738,11 +942,22 @@ async function downloadRange(
           `${rangeName(c)} request for bytes ${start}-${end} answered "${contentRange}"`
         )
       }
+      // A chunk's answer of the wrong length holds the wrong bytes, and storage
+      // can finish the chunk before that shows. So none of it is written.
+      const length = res.message.headers['content-length']
+      const known = length !== undefined || c.needsLength
+      if (c.chunk && known && Number(length) !== end - start + 1) {
+        res.message.destroy()
+        const message = `${rangeName(c)} request for bytes ${start}-${end} answered with ${length ?? 'an unknown number of'} bytes`
+        // The CDN is asked again. Storage isn't: the CDN has the bytes too.
+        throw c.needsLength ? fatal(message) : new Error(message)
+      }
       n = await readBody(c, res.message, start, end - start + 1)
     } catch (err) {
       if (err.fatal || c.run.failure) throw c.run.failure ?? err
       core.debug(`${rangeName(c)} at byte ${start}: ${reason(err)}`)
     }
+    if (c.signal?.aborted) return
     got += n
     if (n > 0) {
       quietSince = Date.now()
@@ -787,10 +1002,11 @@ function reason(err: {
 
 /**
  * Writes the body into the archive at position and returns how many bytes it
- * wrote. Each piece is written before the next is read, so a slow disk holds
- * the body back on the connection rather than in memory, and only time spent
- * waiting on the network counts towards stallMs: the body is closed when no
- * bytes come for that long, and what came before is kept. A body longer than
+ * wrote. It is read about writeSize at a time and written before more is read,
+ * so a slow disk holds the body back on the connection rather than in memory,
+ * and only time spent waiting on the network counts towards stallMs: the body is
+ * closed when no bytes come for that long, and what came before is kept. Bytes
+ * count, here and for onBytes, only once they are written. A body longer than
  * expected fails the download.
  */
 async function readBody(
@@ -801,10 +1017,29 @@ async function readBody(
 ): Promise<number> {
   c.run.live.add(msg)
   if (c.run.failure) msg.destroy()
+  const cut = (): void => void msg.destroy()
+  c.signal?.addEventListener('abort', cut)
   // The stall timer below replaces the socket's idle timeout, which would
   // also count the time spent writing to the disk.
   msg.socket?.setTimeout(0)
   let n = 0
+  let held: Buffer[] = []
+  let heldBytes = 0
+  const write = async (): Promise<void> => {
+    const data = Buffer.concat(held)
+    held = []
+    heldBytes = 0
+    try {
+      await writeAll(c.fd, data, c.base + position + n)
+    } catch (err) {
+      // Fails the download even when the CDN and storage share the chunk:
+      // both write to the same disk.
+      c.run.fail(fatal(`Writing the cache archive: ${err.message}`))
+      throw c.run.failure
+    }
+    n += data.length
+    c.onBytes(data.length)
+  }
   let timer: NodeJS.Timeout | undefined
   const arm = (): void => {
     clearTimeout(timer)
@@ -820,27 +1055,34 @@ async function readBody(
     arm()
     for await (const chunk of msg as AsyncIterable<Buffer>) {
       clearTimeout(timer)
-      if (n + chunk.length > expected) {
+      held.push(chunk)
+      heldBytes += chunk.length
+      if (n + heldBytes > expected) {
         throw fatal(
           `${rangeName(c)} at byte ${position} sent more than ${expected} bytes`
         )
       }
-      try {
-        await writeAll(c.fd, chunk, c.base + position + n)
-      } catch (err) {
-        throw fatal(`Writing the cache archive: ${err.message}`)
+      if (
+        heldBytes >= writeSize ||
+        n + heldBytes === expected ||
+        c.writeAtOnce?.()
+      ) {
+        await write()
       }
-      n += chunk.length
-      c.onBytes(chunk.length)
       arm()
     }
   } catch (err) {
     if (err.fatal) throw err
-    core.debug(`${rangeName(c)} at byte ${position + n}: ${reason(err)}`)
+    core.debug(
+      `${rangeName(c)} at byte ${position + n + heldBytes}: ${reason(err)}`
+    )
   } finally {
     clearTimeout(timer)
     c.run.live.delete(msg)
+    c.signal?.removeEventListener('abort', cut)
   }
+  // The body ended early: what it brought is kept, unless nobody needs it.
+  if (heldBytes > 0 && !c.run.failure && !c.signal?.aborted) await write()
   return n
 }
 

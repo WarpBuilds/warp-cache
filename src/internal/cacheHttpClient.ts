@@ -369,7 +369,7 @@ export async function downloadCacheChunks(
   chunks: CommonsS3CacheChunk[],
   archivePath: string
 ): Promise<void> {
-  const parts = chunks.map(({url, size}, i) => {
+  const parts = chunks.map(({url, direct_url: directUrl, size}, i) => {
     if (
       !url ||
       typeof size !== 'number' ||
@@ -378,7 +378,7 @@ export async function downloadCacheChunks(
     ) {
       throw new Error(`Cache chunk ${i + 1} has no usable URL or size`)
     }
-    return {url, size, chunk: i + 1}
+    return {url, directUrl, size, chunk: i + 1}
   })
   await downloadCacheChunksConcurrent(parts, archivePath, {
     timeoutInMs: 30000,
